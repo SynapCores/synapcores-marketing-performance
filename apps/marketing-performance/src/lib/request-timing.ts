@@ -8,7 +8,14 @@
  *
  * Privacy: only the route PATTERN is logged (/visitors/[id], never the id), no
  * query string, no SQL, no values, no IPs. Paths that aren't app routes are
- * logged as /[other]. Static assets are skipped.
+ * logged as /[other] (only when slow or failing, so scanners don't fill the
+ * journal). Static assets are skipped.
+ *
+ * The Server-Timing header is sent ONLY on the signed-in app pages
+ * (SERVER_TIMING_ROUTES). Logged-out routes (login, forgot-password, register,
+ * auth API, beacons) never get it: a server action there can run a different
+ * number of statements depending on whether an email has an account, and the
+ * header would turn that into an account-existence oracle.
  *
  * How: installRequestTiming() (called once from instrumentation.ts) wraps the
  * Node HTTP server's 'request' event so each request runs inside an
@@ -82,6 +89,13 @@ const STATIC_ROUTES = new Set([
   '/settings/mcp-tokens', '/settings/profile', '/settings/workspace', '/login', '/login/magic', '/login/verify', '/register',
   '/forgot-password', '/onboard', '/api/v1/collect',
 ]);
+/** Signed-in app pages: the only responses that carry the Server-Timing header. */
+export const SERVER_TIMING_ROUTES: ReadonlySet<string> = new Set([
+  '/dashboard', '/visitors', '/visitors/[id]', '/installs', '/utm-campaigns', '/utm-campaigns/builder', '/ingest', '/campaigns',
+  '/attribution', '/creative', '/recommendations', '/tables', '/tables/[table]', '/team', '/audit', '/settings', '/settings/pixels',
+  '/settings/api-keys', '/settings/mcp-tokens', '/settings/profile', '/settings/workspace',
+]);
+
 const DYNAMIC_ROUTES: Array<[RegExp, string]> = [
   [/^\/visitors\/[^/]+$/, '/visitors/[id]'],
   [/^\/tables\/[^/]+$/, '/tables/[table]'],
@@ -121,9 +135,9 @@ export function timingLine(method: string, route: string, kind: string, status: 
   return `[timing] ${method} ${route}${k} ${status} ${Math.round(totalMs)}ms db=${stats.n}x/${Math.round(stats.ms)}ms max=${Math.round(stats.max)}ms${stats.errors ? ` errors=${stats.errors}` : ''}`;
 }
 
-/** Should this finished request be logged? Beacons only when slow or failing. */
+/** Should this finished request be logged? Beacons and non-app paths only when slow or failing. */
 export function shouldLog(route: string, status: number, totalMs: number, env: Record<string, string | undefined> = process.env): boolean {
-  if (route === '/api/v1/collect') {
+  if (route === '/api/v1/collect' || route === '/[other]') {
     const n = Number(env.REQUEST_TIMING_COLLECT_LOG_MS);
     const min = Number.isFinite(n) && n >= 0 ? n : 1000;
     return status >= 500 || totalMs >= min;
@@ -134,6 +148,7 @@ export function shouldLog(route: string, status: number, totalMs: number, env: R
 function requestKind(req: IncomingMessage): string {
   const h = req.headers;
   if (h['next-action']) return 'action';
+  if (h['next-router-prefetch'] === '1') return 'prefetch';
   if (h['rsc'] === '1') return 'rsc';
   return '';
 }
@@ -170,20 +185,25 @@ export function installRequestTiming(opts: InstallOptions = {}): boolean {
         stats = s;
         const method = String(req.method ?? 'GET');
         const kind = requestKind(req);
-        const origWriteHead = res.writeHead;
-        res.writeHead = function patchedWriteHead(this: ServerResponse, ...a: unknown[]) {
-          try {
-            if (!this.headersSent && !this.getHeader('server-timing')) this.setHeader('Server-Timing', serverTimingValue(s, performance.now() - s.t0));
-          } catch {
-            /* never break the response */
-          }
-          return (origWriteHead as (...x: unknown[]) => ServerResponse).apply(this, a);
-        } as typeof res.writeHead;
+        if (SERVER_TIMING_ROUTES.has(route)) {
+          const origWriteHead = res.writeHead;
+          res.writeHead = function patchedWriteHead(this: ServerResponse, ...a: unknown[]) {
+            try {
+              if (!this.headersSent && !this.getHeader('server-timing')) this.setHeader('Server-Timing', serverTimingValue(s, performance.now() - s.t0));
+            } catch {
+              /* never break the response */
+            }
+            return (origWriteHead as (...x: unknown[]) => ServerResponse).apply(this, a);
+          } as typeof res.writeHead;
+        }
         const r = route;
-        res.once('finish', () => {
+        // 'close' also fires when the client gives up (a user leaving a slow page,
+        // a cancelled router fetch): those are logged as "aborted".
+        res.once('close', () => {
           try {
             const total = performance.now() - s.t0;
-            if (shouldLog(r, res.statusCode, total, env)) log(timingLine(method, r, kind, res.statusCode, total, s));
+            const k = res.writableFinished ? kind : kind ? `${kind} aborted` : 'aborted';
+            if (shouldLog(r, res.statusCode, total, env) || !res.writableFinished) log(timingLine(method, r, k, res.statusCode, total, s));
           } catch {
             /* ignore */
           }

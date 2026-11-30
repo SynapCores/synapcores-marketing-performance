@@ -4,12 +4,15 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { SwrCache } from '../src/lib/swr-cache';
 import { guardedTruncation, truncationGuardSql, truncationSql } from '../src/lib/visitor/retention';
-import { tenantFilterMode, tenantMatch } from '../src/lib/visitor/tenant-filter';
+import { describeTenantFilter, tenantFilterMode, tenantMatch } from '../src/lib/visitor/tenant-filter';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import {
   installRequestTiming,
   newStats,
   noteStatement,
   routeLabel,
+  SERVER_TIMING_ROUTES,
   serverTimingValue,
   shouldLog,
   timingLine,
@@ -107,6 +110,25 @@ test('swr: a value older than maxStaleMs is not served; callers wait for the loa
   assert.equal(await cache.get('t', async () => 'new'), 'new');
 });
 
+test('swr: once past maxStaleMs, callers wait for the refresh already in flight (the old value is never served)', async () => {
+  const c = clock();
+  const cache = new SwrCache<string, string>({ freshMs: 30_000, maxStaleMs: 300_000, now: c.now });
+  await cache.get('t', async () => 'old');
+  c.advance(60_000);
+  const d = deferred<string>();
+  let loads = 0;
+  assert.equal(await cache.get('t', () => { loads++; return d.promise; }), 'old'); // stale: served, refresh starts
+  c.advance(300_000); // now too old to serve while that refresh is still running
+  let settled: string | null = null;
+  const waiting = cache.get('t', async () => { loads++; return 'other'; }).then((v) => (settled = v));
+  await tick();
+  assert.equal(settled, null); // not served the old value
+  d.resolve('new');
+  await waiting;
+  assert.equal(settled, 'new');
+  assert.equal(loads, 1); // joined the in-flight refresh, no second load
+});
+
 test('swr: maxStaleMs equal to freshMs behaves like a plain TTL cache (stale serving off)', async () => {
   const c = clock();
   const cache = new SwrCache<string, string>({ freshMs: 30_000, maxStaleMs: 0, now: c.now });
@@ -126,6 +148,23 @@ test('swr: invalidate drops the entry; an in-flight load still answers but is no
   assert.equal(await cache.get('t', async () => 'fresh'), 'fresh');
   cache.invalidate();
   assert.equal(await cache.get('t', async () => 'again'), 'again');
+});
+
+test('swr: refreshDelayMs defers the background refresh (still single flight); foreground loads are not delayed', async () => {
+  const c = clock();
+  const cache = new SwrCache<string, string>({ freshMs: 30_000, maxStaleMs: 300_000, refreshDelayMs: 40, now: c.now });
+  let calls = 0;
+  const t0 = Date.now();
+  assert.equal(await cache.get('t', async () => { calls++; return 'v1'; }), 'v1'); // first load: immediate
+  assert.ok(Date.now() - t0 < 30);
+  c.advance(31_000);
+  const refresh = async () => { calls++; return 'v2'; };
+  assert.equal(await cache.get('t', refresh), 'v1');
+  assert.equal(await cache.get('t', refresh), 'v1');
+  assert.equal(calls, 1); // scheduled, not started yet
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(calls, 2); // started once after the delay
+  assert.equal(await cache.get('t', refresh), 'v2');
 });
 
 test('swr: keys are independent', async () => {
@@ -229,8 +268,17 @@ test('timing strings: header and journal line carry counts and durations only', 
   assert.match(serverTimingValue(one, 1), /desc="1 statement"$/);
 });
 
-test('shouldLog: beacons only when slow or failing; everything else always', () => {
+test('SERVER_TIMING_ROUTES: signed-in pages only', () => {
+  for (const r of ['/login', '/forgot-password', '/register', '/api/auth/[...nextauth]', '/api/v1/collect', '/[other]', '/', '/reset-password/[token]', '/accept-invite/[token]', '/onboard', '/login/magic', '/login/verify']) {
+    assert.equal(SERVER_TIMING_ROUTES.has(r), false, r);
+  }
+  for (const r of ['/dashboard', '/visitors', '/visitors/[id]', '/installs', '/utm-campaigns', '/tables/[table]']) assert.equal(SERVER_TIMING_ROUTES.has(r), true, r);
+});
+
+test('shouldLog: beacons and non-app paths only when slow or failing; everything else always', () => {
   assert.equal(shouldLog('/visitors', 200, 5, {}), true);
+  assert.equal(shouldLog('/[other]', 404, 5, {}), false);
+  assert.equal(shouldLog('/[other]', 200, 1500, {}), true);
   assert.equal(shouldLog('/api/v1/collect', 200, 30, {}), false);
   assert.equal(shouldLog('/api/v1/collect', 200, 1000, {}), true);
   assert.equal(shouldLog('/api/v1/collect', 503, 3, {}), true);
@@ -278,12 +326,19 @@ test('installRequestTiming: Server-Timing header + one journal line per request;
     });
   const a = await get('/visitors/pv-123?x=1');
   const b = await get('/_next/static/x.js');
+  const loggedOut = await Promise.all(['/forgot-password', '/login', '/login/magic', '/register', '/api/auth/session', '/api/v1/collect', '/reset-password/tok'].map((p) => get(p)));
+  const other = await get('/wp-login.php');
   await new Promise((r) => setTimeout(r, 20));
   server.close();
   assert.match(String(a.headers['server-timing']), /^app;dur=[\d.]+, db;dur=20;desc="2 statements"$/);
   assert.equal(b.headers['server-timing'], undefined);
-  assert.equal(lines.length, 1);
+  for (const r of loggedOut) assert.equal(r.headers['server-timing'], undefined); // no account-existence oracle
+  assert.equal(other.headers['server-timing'], undefined);
+  // journal: the app page, the 6 logged-out pages/APIs (fast beacons and fast /[other] are not logged)
+  assert.equal(lines.length, 7);
   assert.match(lines[0]!, /^\[timing\] GET \/visitors\/\[id\] 200 \d+ms db=2x\/20ms max=12ms$/);
+  assert.ok(lines.some((l) => l.startsWith('[timing] GET /forgot-password 200')));
+  assert.ok(!lines.some((l) => l.includes('/api/v1/collect') || l.includes('/[other]')));
   assert.doesNotMatch(lines[0]!, /pv-123|\?x=1/);
 });
 
@@ -306,10 +361,39 @@ test('tenantMatch: scan form by default (not index-mappable), plain form on requ
   assert.throws(() => tenantMatch(1.5, 'scan'));
 });
 
-test('tenantMatch: COALESCE form selects exactly the rows of tenant_id = $1 (tenant_id is NOT NULL)', () => {
-  // In-memory model of both predicates over a two-tenant sample, incl. the empty-string edge.
-  const rows = [{ t: 'a' }, { t: 'a' }, { t: 'b' }, { t: '' }];
-  const plain = (p: string) => rows.filter((r) => r.t === p).length;
-  const scan = (p: string) => rows.filter((r) => (r.t ?? '') === p).length;
-  for (const p of ['a', 'b', 'zz']) assert.equal(scan(p), plain(p));
+test('tenantMatch: concat spelling, boot description', () => {
+  assert.equal(tenantMatch(2, 'concat'), "tenant_id || '' = $2");
+  assert.equal(tenantFilterMode({ PM_TENANT_FILTER: 'concat' }), 'concat');
+  assert.equal(describeTenantFilter('scan'), "[pm-events] tenant filter: scan (COALESCE(tenant_id, '') = $1); PM_TENANT_FILTER=plain|concat switches it");
+  // Row equivalence of the forms is a property of the engine, proven on the real engine with two tenants
+  // (reports/mktperf-latency-2026-11-30, section 2.1), not re-implemented here.
+});
+
+// ── wiring (source text): readers keep the scan form, the sweep keeps its guard ──
+const SRC = path.resolve(__dirname, '../../src/lib');
+const src = (f: string) => readFileSync(path.join(SRC, f), 'utf8');
+
+test('wiring: no pm_events read uses a bare tenant_id = $n; every tenant-filtered pm_events read goes through tenantMatch', () => {
+  for (const f of ['event-store.ts', 'installs-store.ts']) {
+    const text = src(f);
+    // statements are template literals; split on backticks and look at each SQL string
+    const sqls = text.split('`').filter((x, i) => i % 2 === 1 && /\bpm_events\b/.test(x) && /^\s*(SELECT|WITH)\b/i.test(x));
+    for (const q of sqls) {
+      assert.doesNotMatch(q, /\btenant_id\s*=\s*\$\d/, `${f}: bare tenant predicate in: ${q.slice(0, 80)}`);
+    }
+    assert.ok(sqls.length > 0, `${f}: found the pm_events reads`);
+  }
+  const es = src('event-store.ts');
+  assert.match(es, /const parts = \[tenantMatch\(1\)\]/); // whereClause (listVisitors)
+  assert.match(es, /let where = tenantMatch\(1\)/); // kindCounts
+  assert.ok((es.match(/\$\{tenantMatch\(1\)\}/g) ?? []).length >= 13);
+  assert.ok((src('installs-store.ts').match(/\$\{tenantMatch\(1\)\}/g) ?? []).length === 3);
+});
+
+test('wiring: truncateExpiredIps runs the guarded sweep, never the bare UPDATE', () => {
+  const es = src('event-store.ts');
+  const body = es.slice(es.indexOf('export async function truncateExpiredIps'), es.indexOf('// ── reads'));
+  assert.match(body, /guardedTruncation\(/);
+  assert.doesNotMatch(body, /truncationSql\(/);
+  assert.doesNotMatch(es, /import \{[^}]*\btruncationSql\b[^}]*\} from '\.\/visitor\/retention'/);
 });

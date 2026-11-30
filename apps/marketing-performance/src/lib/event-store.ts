@@ -284,6 +284,7 @@ function ctxCache(): SwrCache<string, VisitorContext> {
     c = new SwrCache<string, VisitorContext>({
       freshMs: CTX_FRESH_MS,
       maxStaleMs: Math.max(CTX_FRESH_MS, contextStaleMs()),
+      refreshDelayMs: 2_000, // let the page being rendered finish its own reads first
       onRefreshError: (e) => console.warn('[visitor-context] background refresh failed; serving the previous one:', (e as Error)?.message ?? e),
     });
     g[CTX_KEY] = c;
@@ -529,6 +530,7 @@ function filterCache(): SwrCache<string, FilterOptions> {
     c = new SwrCache<string, FilterOptions>({
       freshMs: 60_000,
       maxStaleMs: 10 * 60_000,
+      refreshDelayMs: 2_000,
       onRefreshError: (e) => console.warn('[filter-options] background refresh failed; serving the previous ones:', (e as Error)?.message ?? e),
     });
     g[FILTER_KEY] = c;

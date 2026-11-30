@@ -12,17 +12,27 @@
  * checked with two tenants). Lookups by anonymous_id still use their own index
  * (visitor detail ~3 ms, the 200-visitor lookups ~95 ms, unchanged).
  *
- * PM_TENANT_FILTER=plain switches back to `tenant_id = $n` without a release
- * (for an engine where the index path is the faster one).
+ * PM_TENANT_FILTER switches the form without a release:
+ *   (unset)  `COALESCE(tenant_id, '') = $n`  scan (default)
+ *   concat   `tenant_id || '' = $n`          scan, other spelling (in case an engine folds COALESCE on a NOT NULL column)
+ *   plain    `tenant_id = $n`                index (for an engine where the index path is the faster one)
  */
-export type TenantFilterMode = 'scan' | 'plain';
+export type TenantFilterMode = 'scan' | 'concat' | 'plain';
 
 export function tenantFilterMode(env: Record<string, string | undefined> = process.env): TenantFilterMode {
-  return String(env.PM_TENANT_FILTER ?? '').trim().toLowerCase() === 'plain' ? 'plain' : 'scan';
+  const v = String(env.PM_TENANT_FILTER ?? '').trim().toLowerCase();
+  return v === 'plain' ? 'plain' : v === 'concat' ? 'concat' : 'scan';
 }
 
-/** `COALESCE(tenant_id, '') = $n` (default) or `tenant_id = $n` (PM_TENANT_FILTER=plain). */
+/** The predicate for parameter $n in the given (default: configured) form. */
 export function tenantMatch(n: number, mode: TenantFilterMode = tenantFilterMode()): string {
   if (!Number.isInteger(n) || n < 1) throw new Error('bad parameter index');
-  return mode === 'plain' ? `tenant_id = $${n}` : `COALESCE(tenant_id, '') = $${n}`;
+  if (mode === 'plain') return `tenant_id = $${n}`;
+  if (mode === 'concat') return `tenant_id || '' = $${n}`;
+  return `COALESCE(tenant_id, '') = $${n}`;
+}
+
+/** One line for the boot log: which form is active. */
+export function describeTenantFilter(mode: TenantFilterMode = tenantFilterMode()): string {
+  return `[pm-events] tenant filter: ${mode} (${tenantMatch(1, mode)}); PM_TENANT_FILTER=plain|concat switches it`;
 }

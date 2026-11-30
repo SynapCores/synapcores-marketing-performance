@@ -46,6 +46,8 @@ export async function register() {
     } catch (e) {
       console.error('[timing] could not install request timing:', (e as Error).message);
     }
+    const { describeTenantFilter } = await import('./lib/visitor/tenant-filter');
+    console.log(describeTenantFilter());
   }
 
   {

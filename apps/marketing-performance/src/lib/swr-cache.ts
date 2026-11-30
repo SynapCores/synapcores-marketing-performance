@@ -14,10 +14,18 @@
  *   invalidated still answers its waiting callers but is not kept.
  *
  * Age counts from when the value arrived, not from when its load started.
+ *
+ * refreshDelayMs delays the start of a background refresh, so it doesn't
+ * compete with the statements of the page that is being rendered right now
+ * (the engine runs a handful of statements at a time). The stale value is
+ * served meanwhile; the refresh counts as in flight from the moment it is
+ * scheduled, so it still starts only once.
  */
 export interface SwrCacheOptions {
   freshMs: number;
   maxStaleMs: number;
+  /** Delay before a background refresh starts (default 0). */
+  refreshDelayMs?: number;
   now?: () => number;
   /** Called when a background refresh fails (the stale value stays). */
   onRefreshError?: (err: unknown) => void;
@@ -40,6 +48,7 @@ export interface SwrCacheStats {
 export class SwrCache<K, V> {
   readonly freshMs: number;
   readonly maxStaleMs: number;
+  readonly refreshDelayMs: number;
   private readonly now: () => number;
   private readonly onRefreshError?: (err: unknown) => void;
   private readonly slots = new Map<K, Slot<V>>();
@@ -48,7 +57,8 @@ export class SwrCache<K, V> {
   constructor(opts: SwrCacheOptions) {
     this.freshMs = Math.max(0, Math.floor(opts.freshMs));
     this.maxStaleMs = Math.max(this.freshMs, Math.floor(opts.maxStaleMs));
-    this.now = opts.now ?? Date.now;
+    this.refreshDelayMs = Math.max(0, Math.floor(opts.refreshDelayMs ?? 0));
+    this.now = opts.now ?? (() => performance.now()); // monotonic: a wall-clock step can't make a value look fresh
     this.onRefreshError = opts.onRefreshError;
   }
 
@@ -89,12 +99,20 @@ export class SwrCache<K, V> {
   private start(key: K, slot: Slot<V>, load: () => Promise<V>, background: boolean): Promise<V> {
     if (background) this.counters.refreshes++;
     else this.counters.loads++;
-    let p: Promise<V>;
-    try {
-      p = load();
-    } catch (err) {
-      p = Promise.reject(err);
-    }
+    const run = (): Promise<V> => {
+      try {
+        return load();
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    };
+    const p: Promise<V> =
+      background && this.refreshDelayMs > 0
+        ? new Promise<V>((resolve, reject) => {
+            const t = setTimeout(() => run().then(resolve, reject), this.refreshDelayMs);
+            (t as { unref?: () => void }).unref?.();
+          })
+        : run();
     const inflight = p.then(
       (value) => {
         if (this.slots.get(key) === slot && slot.inflight === inflight) {
