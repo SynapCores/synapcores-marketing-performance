@@ -39,6 +39,16 @@ export async function register() {
   if (!process.env.SYNAPCORES_ADMIN_API_KEY) return; // build / tooling context
 
   {
+    // Per-request timing: a [timing] journal line + Server-Timing header (lib/request-timing.ts).
+    try {
+      const { installRequestTiming } = await import('./lib/request-timing');
+      if (installRequestTiming()) console.log('[timing] request timing on (REQUEST_TIMING=off disables it)');
+    } catch (e) {
+      console.error('[timing] could not install request timing:', (e as Error).message);
+    }
+  }
+
+  {
     const { reportCache } = await import('./lib/report-db');
     const c = reportCache();
     console.log(
@@ -66,7 +76,11 @@ export async function register() {
     const run = async () => {
       try {
         const r = await truncateExpiredIps();
-        console.log(`[retention] pm_events: truncated ${r.updated} IP(s) received before ${r.cutoff} UTC (${r.days}-day window)`);
+        console.log(
+          r.skipped
+            ? `[retention] pm_events: no IPs received before ${r.cutoff} UTC left to truncate (${r.days}-day window); UPDATE skipped`
+            : `[retention] pm_events: truncated ${r.updated} IP(s) received before ${r.cutoff} UTC (${r.days}-day window)`,
+        );
       } catch (e) {
         console.error('[retention] pm_events sweep failed:', (e as Error).message);
       }

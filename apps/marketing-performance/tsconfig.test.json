@@ -22,6 +22,8 @@
     "src/lib/collector.ts",
     "src/lib/timezone.ts",
     "src/lib/query-cache.ts",
+    "src/lib/swr-cache.ts",
+    "src/lib/request-timing.ts",
     "src/lib/recipe-sql.ts",
     "src/lib/derived-rebuild.ts",
     "src/lib/ingest-ids.ts",

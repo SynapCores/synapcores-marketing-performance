@@ -47,6 +47,23 @@ import {
 } from './retry';
 import { ENGINE_UNAVAILABLE_DIGEST } from './unavailable';
 
+/**
+ * Optional statement observer: an app may put a `(ms, ok) => void` function on
+ * globalThis under this symbol to time engine statements (e.g. per-request
+ * timing). Called once per `sql()` call, after it settles; never throws.
+ */
+export const SQL_OBSERVER = Symbol.for('synapcores.framework.sql-observer');
+
+function observeSql(ms: number, ok: boolean): void {
+  const o = (globalThis as unknown as Record<symbol, unknown>)[SQL_OBSERVER];
+  if (typeof o !== 'function') return;
+  try {
+    (o as (ms: number, ok: boolean) => void)(ms, ok);
+  } catch {
+    /* an observer must never break a query */
+  }
+}
+
 export interface SynapCoresClientOptions {
   /** Base URL — e.g. http://127.0.0.1:28080 */
   baseUrl?: string;
@@ -217,14 +234,17 @@ export class SynapCoresClient {
     // an engine that has since restarted no longer exists there.
     const b = this.breaker;
     const budgetMs = this.connectRetryBudgetMs;
+    const t0 = performance.now();
     try {
       const result = await withConnectRetry(() => this.sqlOnce<Row>(statement, params), {
         budgetMs: retryBudgetFor(b, Date.now(), budgetMs),
         onRetry: () => noteRefused(b, budgetMs),
       });
       noteReachable(b);
+      observeSql(performance.now() - t0, true);
       return result;
     } catch (err) {
+      observeSql(performance.now() - t0, false);
       if (err instanceof SynapCoresError) {
         noteReachable(b); // the engine answered
       } else if (isConnectionRefused(err)) {

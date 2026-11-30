@@ -5,7 +5,9 @@ import { invalidateReports, reportDb } from './report-db';
 import { PM_EVENTS_ADDED_COLUMNS, PM_EVENTS_DDL, PM_EVENT_COLUMNS, sqlTs, type PmEventRow } from './visitor/events';
 import { CLASSIFIER_VERSION, classifyVisitor, type Classification } from './visitor/classify';
 import type { CrawlerMatcher } from './visitor/crawler-ranges';
-import { retentionCutoff, retentionDays, truncationSql } from './visitor/retention';
+import { guardedTruncation, retentionCutoff, retentionDays } from './visitor/retention';
+import { SwrCache } from './swr-cache';
+import { tenantMatch } from './visitor/tenant-filter';
 import { visitorSource } from './visitor/source';
 import { buildFunnel, FUNNEL_EVENT_TYPES, FUNNEL_STEPS, type FunnelReport } from './visitor/funnel';
 import { classifyKinds, kindMatches, PASSIVE_EVENTS, type KindFilter, type KindVerdict, type VisitorKind, type VisitorProfile } from './visitor/kinds';
@@ -67,16 +69,18 @@ export async function insertEvents(rows: PmEventRow[]): Promise<number> {
   return rows.length;
 }
 
-/** Retention sweep: full IP → /24 or /48 prefix for events older than the window. */
-export async function truncateExpiredIps(now = new Date()): Promise<{ cutoff: string; days: number; updated: number }> {
+/**
+ * Retention sweep: full IP → /24 or /48 prefix for events older than the window.
+ * Guarded: a cheap SELECT … LIMIT 1 first, and the UPDATE only when a row needs
+ * it (on 2.5.1 the UPDATE costs ~+370 MB of engine memory even when it matches
+ * nothing). `skipped` is true when nothing needed truncating.
+ */
+export async function truncateExpiredIps(now = new Date()): Promise<{ cutoff: string; days: number; updated: number; skipped: boolean }> {
   await ensureEventsTable();
   const days = retentionDays();
   const cutoff = retentionCutoff(now, days);
-  const res = await db().sql(truncationSql(cutoff)).finally(() => invalidateReports());
-  // The engine answers an UPDATE with a single [[count]] row.
-  const first = res.rows[0] ? Object.values(res.rows[0] as Row)[0] : undefined;
-  const updated = Number(typeof first === 'number' ? first : res.rowCount) || 0;
-  return { cutoff, days, updated };
+  const r = await guardedTruncation((statement) => db().sql(statement), cutoff, () => invalidateReports());
+  return { cutoff, days, ...r };
 }
 
 // ── reads ────────────────────────────────────────────────────────────────────
@@ -97,7 +101,7 @@ const DAY = /^\d{4}-\d{2}-\d{2}$/;
 
 function whereClause(tenantId: string, f: VisitorFilters): { sql: string; params: unknown[] } {
   const params: unknown[] = [tenantId];
-  const parts = ['tenant_id = $1'];
+  const parts = [tenantMatch(1)];
   const add = (cond: string, v: unknown) => {
     params.push(v);
     parts.push(cond.replace('?', `$${params.length}`));
@@ -187,19 +191,22 @@ export async function listVisitors(tenantId: string, f: VisitorFilters, limit = 
   const inList = placeholders(2, ids.length);
   // NB: tenant_id must be in the inner projection — SynapCores CE applies the
   // inner WHERE after projecting a window-function subquery.
-  const latest = await rdb.sql<Row>(
-    `SELECT * FROM (SELECT tenant_id, anonymous_id, ip, ip_truncated, country, country_name, region, city, browser, browser_version, os,
+  // The two lookups are independent: run them side by side.
+  const [latest, first] = await Promise.all([
+    rdb.sql<Row>(
+      `SELECT * FROM (SELECT tenant_id, anonymous_id, ip, ip_truncated, country, country_name, region, city, browser, browser_version, os,
             device_type, is_bot, bot_name, bot_category, bot_verified, site,
             ROW_NUMBER() OVER (PARTITION BY anonymous_id ORDER BY is_bot DESC, occurred_at DESC) AS rn
-       FROM pm_events WHERE tenant_id = $1 AND anonymous_id IN (${inList})) z WHERE rn = 1`,
-    [tenantId, ...ids],
-  );
-  const first = await rdb.sql<Row>(
-    `SELECT * FROM (SELECT tenant_id, anonymous_id, site, page_path, referrer_domain, utm_source, utm_medium, utm_campaign, utm_content, gclid, fbclid, ttclid, msclkid,
+       FROM pm_events WHERE ${tenantMatch(1)} AND anonymous_id IN (${inList})) z WHERE rn = 1`,
+      [tenantId, ...ids],
+    ),
+    rdb.sql<Row>(
+      `SELECT * FROM (SELECT tenant_id, anonymous_id, site, page_path, referrer_domain, utm_source, utm_medium, utm_campaign, utm_content, gclid, fbclid, ttclid, msclkid,
             ROW_NUMBER() OVER (PARTITION BY anonymous_id ORDER BY occurred_at ASC) AS rn
-       FROM pm_events WHERE tenant_id = $1 AND anonymous_id IN (${inList})) z WHERE rn = 1`,
-    [tenantId, ...ids],
-  );
+       FROM pm_events WHERE ${tenantMatch(1)} AND anonymous_id IN (${inList})) z WHERE rn = 1`,
+      [tenantId, ...ids],
+    ),
+  ]);
   const L = new Map(latest.rows.map((r) => [String(r.anonymous_id), r]));
   const F = new Map(first.rows.map((r) => [String(r.anonymous_id), r]));
   return kept.map((a) => {
@@ -252,29 +259,54 @@ interface VisitorContext {
   touchRows: TouchRow[];
 }
 
-const ctxCache = new Map<string, { at: number; p: Promise<VisitorContext> }>();
-const CTX_TTL_MS = 30_000;
+const CTX_FRESH_MS = 30_000;
+
+/**
+ * VISITOR_CONTEXT_STALE_MS: how old a cached visitor context may be and still
+ * be served while a fresh one loads in the background (default 300000 = 5 min,
+ * 0..3600000). 0 turns stale serving off: past 30 s every caller waits for a
+ * reload, as before.
+ */
+export function contextStaleMs(env: Record<string, string | undefined> = process.env): number {
+  const raw = env.VISITOR_CONTEXT_STALE_MS;
+  const n = raw == null || raw.trim() === '' ? NaN : Number(raw);
+  if (!Number.isFinite(n)) return 5 * 60_000;
+  return Math.min(3_600_000, Math.max(0, Math.floor(n)));
+}
+
+const CTX_KEY = Symbol.for('synapcores.marketing-performance.visitor-context');
+
+/** One cache per process (pages, route handlers and instrumentation share it, like the report cache). */
+function ctxCache(): SwrCache<string, VisitorContext> {
+  const g = globalThis as unknown as Record<symbol, SwrCache<string, VisitorContext> | undefined>;
+  let c = g[CTX_KEY];
+  if (!c) {
+    c = new SwrCache<string, VisitorContext>({
+      freshMs: CTX_FRESH_MS,
+      maxStaleMs: Math.max(CTX_FRESH_MS, contextStaleMs()),
+      onRefreshError: (e) => console.warn('[visitor-context] background refresh failed; serving the previous one:', (e as Error)?.message ?? e),
+    });
+    g[CTX_KEY] = c;
+  }
+  return c;
+}
 
 /** Drop the cached kinds/touches (after a write that changes them). */
 export function invalidateVisitorContext(tenantId?: string) {
-  if (tenantId) ctxCache.delete(tenantId);
-  else ctxCache.clear();
+  ctxCache().invalidate(tenantId);
 }
 
 /**
  * Kind verdict for every visitor of the workspace, plus their UTM touches.
  * Computed over all of the tenant's visitors (bursts need the neighbours, not
- * just the filtered page) and cached for 30 s.
+ * just the filtered page). Fresh for 30 s; after that the previous context is
+ * served at once (up to VISITOR_CONTEXT_STALE_MS old) while one background load
+ * replaces it, so a page no longer waits on these four whole-tenant scans after
+ * a pause. Visitors newer than the context get the plain verdict (bot flag),
+ * as before, until the refresh lands.
  */
 export function visitorContext(tenantId: string): Promise<VisitorContext> {
-  const hit = ctxCache.get(tenantId);
-  if (hit && Date.now() - hit.at < CTX_TTL_MS) return hit.p;
-  const p = loadVisitorContext(tenantId).catch((e) => {
-    ctxCache.delete(tenantId);
-    throw e;
-  });
-  ctxCache.set(tenantId, { at: Date.now(), p });
-  return p;
+  return ctxCache().get(tenantId, () => loadVisitorContext(tenantId));
 }
 
 const PASSIVE_LIST = [...PASSIVE_EVENTS].map(lit).join(',');
@@ -287,16 +319,16 @@ async function loadVisitorContext(tenantId: string): Promise<VisitorContext> {
               SUM(CASE WHEN event_type = 'pageview' OR event_type = 'page_view' THEN 1 ELSE 0 END) AS pageviews,
               SUM(CASE WHEN event_type IN (${PASSIVE_LIST}) THEN 0 ELSE 1 END) AS interactions,
               MAX(CASE WHEN is_bot = TRUE THEN 1 ELSE 0 END) AS any_bot
-         FROM pm_events WHERE tenant_id = $1 GROUP BY anonymous_id LIMIT ${MAX_VISITORS}`,
+         FROM pm_events WHERE ${tenantMatch(1)} GROUP BY anonymous_id LIMIT ${MAX_VISITORS}`,
       [tenantId],
     ),
     db().sql<Row>(
       `SELECT * FROM (SELECT tenant_id, anonymous_id, site, utm_source, referrer_domain, browser, os, device_type, screen_w, screen_h,
               ROW_NUMBER() OVER (PARTITION BY anonymous_id ORDER BY occurred_at ASC) AS rn
-         FROM pm_events WHERE tenant_id = $1) z WHERE rn = 1 LIMIT ${MAX_VISITORS}`,
+         FROM pm_events WHERE ${tenantMatch(1)}) z WHERE rn = 1 LIMIT ${MAX_VISITORS}`,
       [tenantId],
     ),
-    db().sql<Row>(`SELECT anonymous_id, ip FROM pm_events WHERE tenant_id = $1 AND ip IS NOT NULL GROUP BY anonymous_id, ip LIMIT ${MAX_VISITORS * 3}`, [tenantId]),
+    db().sql<Row>(`SELECT anonymous_id, ip FROM pm_events WHERE ${tenantMatch(1)} AND ip IS NOT NULL GROUP BY anonymous_id, ip LIMIT ${MAX_VISITORS * 3}`, [tenantId]),
     utmTouches(tenantId, null),
   ]);
   const F = new Map(first.rows.map((r) => [String(r.anonymous_id), r]));
@@ -341,7 +373,7 @@ async function loadVisitorContext(tenantId: string): Promise<VisitorContext> {
 export async function kindCounts(tenantId: string, sinceTs: string | null, site?: string | null): Promise<Record<VisitorKind, number>> {
   await ensureEventsTable();
   const params: unknown[] = [tenantId];
-  let where = 'tenant_id = $1';
+  let where = tenantMatch(1);
   if (sinceTs) {
     params.push(sinceTs);
     where += ` AND occurred_at >= $${params.length}`;
@@ -365,7 +397,7 @@ export async function kindCounts(tenantId: string, sinceTs: string | null, site?
 // ── UTM campaigns ────────────────────────────────────────────────────────────
 async function utmTouches(tenantId: string, f: { site?: string | null; from?: string | null; to?: string | null; tz?: string | null } | null): Promise<TouchRow[]> {
   const params: unknown[] = [tenantId];
-  const parts = ['tenant_id = $1', '(utm_source IS NOT NULL OR utm_campaign IS NOT NULL)'];
+  const parts = [tenantMatch(1), '(utm_source IS NOT NULL OR utm_campaign IS NOT NULL)'];
   const add = (cond: string, v: unknown) => {
     params.push(v);
     parts.push(cond.replace('?', `$${params.length}`));
@@ -398,7 +430,7 @@ export async function campaignReport(tenantId: string, f: CampaignFilters): Prom
     utmTouches(tenantId, f),
     reportDb(tenantId).sql<Row>(
       `SELECT anonymous_id, event_type, MIN(occurred_at) AS first_at FROM pm_events
-        WHERE tenant_id = $1 AND event_type IN (${CONVERSION_TYPES.map(lit).join(',')}) GROUP BY anonymous_id, event_type LIMIT 100000`,
+        WHERE ${tenantMatch(1)} AND event_type IN (${CONVERSION_TYPES.map(lit).join(',')}) GROUP BY anonymous_id, event_type LIMIT 100000`,
       [tenantId],
     ),
     listCampaigns(tenantId),
@@ -467,7 +499,7 @@ export async function visitorEvents(tenantId: string, anonymousId: string, limit
   await ensureEventsTable();
   const lim = Math.max(1, Math.min(5000, Math.floor(limit)));
   const res = await reportDb(tenantId).sql<Row>(
-    `SELECT * FROM pm_events WHERE tenant_id = $1 AND anonymous_id = $2 ORDER BY occurred_at ASC LIMIT ${lim}`,
+    `SELECT * FROM pm_events WHERE ${tenantMatch(1)} AND anonymous_id = $2 ORDER BY occurred_at ASC LIMIT ${lim}`,
     [tenantId, anonymousId],
   );
   return res.rows;
@@ -481,24 +513,54 @@ export interface FilterOptions {
   utm_campaigns: string[];
 }
 
+const FILTER_KEY = Symbol.for('synapcores.marketing-performance.filter-options');
+
+/**
+ * Filter dropdown values change slowly (a new site or campaign shows up now and
+ * then), so they are kept fresh for 60 s and otherwise served up to 10 min old
+ * while one background load replaces them. The pages that show them (/visitors,
+ * /utm-campaigns, the link builder) then don't wait on three whole-tenant
+ * GROUP BYs after a pause.
+ */
+function filterCache(): SwrCache<string, FilterOptions> {
+  const g = globalThis as unknown as Record<symbol, SwrCache<string, FilterOptions> | undefined>;
+  let c = g[FILTER_KEY];
+  if (!c) {
+    c = new SwrCache<string, FilterOptions>({
+      freshMs: 60_000,
+      maxStaleMs: 10 * 60_000,
+      onRefreshError: (e) => console.warn('[filter-options] background refresh failed; serving the previous ones:', (e as Error)?.message ?? e),
+    });
+    g[FILTER_KEY] = c;
+  }
+  return c;
+}
+
 export async function filterOptions(tenantId: string): Promise<FilterOptions> {
   await ensureEventsTable();
+  return filterCache().get(tenantId, () => loadFilterOptions(tenantId));
+}
+
+async function loadFilterOptions(tenantId: string): Promise<FilterOptions> {
   const rdb = reportDb(tenantId);
-  const sites = await rdb.sql<Row>(
-    `SELECT site, COUNT(*) AS n FROM pm_events WHERE tenant_id = $1 AND site IS NOT NULL GROUP BY site ORDER BY n DESC LIMIT 50`,
-    [tenantId],
-  );
-  const countries = await rdb.sql<Row>(
-    `SELECT country, country_name, COUNT(*) AS n FROM pm_events WHERE tenant_id = $1 AND country IS NOT NULL
+  // Independent reads: side by side instead of one after another.
+  const [sites, countries, utm] = await Promise.all([
+    rdb.sql<Row>(
+      `SELECT site, COUNT(*) AS n FROM pm_events WHERE ${tenantMatch(1)} AND site IS NOT NULL GROUP BY site ORDER BY n DESC LIMIT 50`,
+      [tenantId],
+    ),
+    rdb.sql<Row>(
+      `SELECT country, country_name, COUNT(*) AS n FROM pm_events WHERE ${tenantMatch(1)} AND country IS NOT NULL
       GROUP BY country, country_name ORDER BY n DESC LIMIT 100`,
-    [tenantId],
-  );
-  const utm = await rdb.sql<Row>(
-    `SELECT utm_source, utm_medium, utm_campaign, COUNT(*) AS n FROM pm_events
-      WHERE tenant_id = $1 AND (utm_source IS NOT NULL OR utm_campaign IS NOT NULL)
+      [tenantId],
+    ),
+    rdb.sql<Row>(
+      `SELECT utm_source, utm_medium, utm_campaign, COUNT(*) AS n FROM pm_events
+      WHERE ${tenantMatch(1)} AND (utm_source IS NOT NULL OR utm_campaign IS NOT NULL)
       GROUP BY utm_source, utm_medium, utm_campaign ORDER BY n DESC LIMIT 500`,
-    [tenantId],
-  );
+      [tenantId],
+    ),
+  ]);
   const uniq = (k: string) => [...new Set(utm.rows.map((r) => asStr(r[k])).filter((x): x is string => !!x))].sort((a, b) => a.localeCompare(b));
   return {
     sites: sites.rows.map((r) => String(r.site)),
@@ -535,12 +597,12 @@ export async function visitorBreakdown(tenantId: string, days = 30): Promise<Vis
   const [perVisitor, bots, ctx] = await Promise.all([
     rdb.sql<Row>(
       `SELECT anonymous_id, country, country_name, COUNT(*) AS events, MAX(CASE WHEN is_bot = TRUE THEN 1 ELSE 0 END) AS any_bot
-         FROM pm_events WHERE tenant_id = $1 AND occurred_at >= $2 GROUP BY anonymous_id, country, country_name LIMIT ${MAX_VISITORS * 2}`,
+         FROM pm_events WHERE ${tenantMatch(1)} AND occurred_at >= $2 GROUP BY anonymous_id, country, country_name LIMIT ${MAX_VISITORS * 2}`,
       [tenantId, since],
     ),
     rdb.sql<Row>(
       `SELECT bot_name, bot_category, bot_verified, COUNT(*) AS events
-         FROM pm_events WHERE tenant_id = $1 AND occurred_at >= $2 AND is_bot = TRUE
+         FROM pm_events WHERE ${tenantMatch(1)} AND occurred_at >= $2 AND is_bot = TRUE
         GROUP BY bot_name, bot_category, bot_verified ORDER BY events DESC LIMIT 10`,
       [tenantId, since],
     ),
@@ -589,7 +651,7 @@ export async function conversionFunnel(tenantId: string, days = 30): Promise<Fun
   const r = await reportDb(tenantId).sql<Row>(
     `SELECT site, event_type, anonymous_id, COUNT(*) AS events
        FROM pm_events
-      WHERE tenant_id = $1 AND occurred_at >= $2 AND is_bot = FALSE
+      WHERE ${tenantMatch(1)} AND occurred_at >= $2 AND is_bot = FALSE
         AND event_type IN (${FUNNEL_EVENT_TYPES.map(lit).join(',')})
       GROUP BY site, event_type, anonymous_id
       LIMIT ${cap}`,

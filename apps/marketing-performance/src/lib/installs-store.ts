@@ -7,6 +7,7 @@ import { invalidateReports, reportDb } from './report-db';
 import { ensureEventsTable, lit, visitorContext, windowStart } from './event-store';
 import { TOUCH_EVENTS } from './collector';
 import { sqlTs } from './visitor/events';
+import { tenantMatch } from './visitor/tenant-filter';
 import {
   DOWNLOADS_FILE,
   DOWNLOADS_RECORD_TYPES,
@@ -391,18 +392,18 @@ export async function downloadFunnel(tenantId: string, days: number): Promise<Do
     rdb.sql<Row>(
       `SELECT anonymous_id, SUM(CASE WHEN event_type = 'pageview' OR event_type = 'page_view' THEN 1 ELSE 0 END) AS pageviews
          FROM pm_events
-        WHERE tenant_id = $1 AND occurred_at >= $2 AND is_bot = FALSE AND site IN (${siteList})
+        WHERE ${tenantMatch(1)} AND occurred_at >= $2 AND is_bot = FALSE AND site IN (${siteList})
           AND page_path IN (${DOWNLOAD_PATHS.map(lit).join(',')}) AND event_type IN (${TOUCH_LIST})
         GROUP BY anonymous_id LIMIT ${cap}`,
       [tenantId, since],
     ),
     rdb.sql<Row>(
       `SELECT anonymous_id FROM pm_events
-        WHERE tenant_id = $1 AND occurred_at >= $2 AND is_bot = FALSE AND site IN (${siteList}) AND event_type IN (${ctaList})
+        WHERE ${tenantMatch(1)} AND occurred_at >= $2 AND is_bot = FALSE AND site IN (${siteList}) AND event_type IN (${ctaList})
         GROUP BY anonymous_id LIMIT ${cap}`,
       [tenantId, since],
     ),
-    rdb.sql<Row>(`SELECT anonymous_id FROM pm_events WHERE tenant_id = $1 AND site IN (${siteList}) AND event_type IN (${ctaList}) LIMIT 1`, [tenantId]),
+    rdb.sql<Row>(`SELECT anonymous_id FROM pm_events WHERE ${tenantMatch(1)} AND site IN (${siteList}) AND event_type IN (${ctaList}) LIMIT 1`, [tenantId]),
     visitorContext(tenantId),
   ]);
   // Humans only: bots, internal and suspected visitors are left out (like the conversion funnel).

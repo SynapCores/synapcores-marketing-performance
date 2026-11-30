@@ -40,6 +40,44 @@ export function truncationSql(cutoff: string): string {
   return `UPDATE pm_events SET ip = ip_prefix, ip_truncated = TRUE WHERE received_at < '${cutoff}' AND ip_truncated = FALSE`;
 }
 
+/**
+ * Pre-check for the sweep: one row that still needs truncating, if any. A plain
+ * SELECT is cheap (~70-80 ms, +3-5 MB), while on SynapCores 2.5.1 the UPDATE
+ * costs O(rows) in engine memory even when it matches nothing (~+370 MB at
+ * 35.7k rows). On prod that UPDATE, run at every app start and every 6 h,
+ * pushed the engine over the watchdog limit. Same WHERE as truncationSql.
+ */
+export function truncationGuardSql(cutoff: string): string {
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(cutoff)) throw new Error('bad cutoff');
+  return `SELECT event_id FROM pm_events WHERE received_at < '${cutoff}' AND ip_truncated = FALSE LIMIT 1`;
+}
+
+type SqlRunner = (statement: string) => Promise<{ rows: ReadonlyArray<unknown>; rowCount?: number }>;
+
+/**
+ * The sweep: run the guard, and the UPDATE only when a row needs it. `run`
+ * executes one statement (the engine client in production, a fake in tests).
+ * `afterUpdate` runs once the UPDATE was attempted (cache invalidation).
+ */
+export async function guardedTruncation(
+  run: SqlRunner,
+  cutoff: string,
+  afterUpdate: () => void = () => undefined,
+): Promise<{ updated: number; skipped: boolean }> {
+  const pending = await run(truncationGuardSql(cutoff));
+  if (!pending.rows.length) return { updated: 0, skipped: true };
+  let res: Awaited<ReturnType<SqlRunner>>;
+  try {
+    res = await run(truncationSql(cutoff));
+  } finally {
+    afterUpdate();
+  }
+  // The engine answers an UPDATE with a single [[count]] row.
+  const row = res.rows[0];
+  const first = row && typeof row === 'object' ? Object.values(row as Record<string, unknown>)[0] : undefined;
+  return { updated: Number(typeof first === 'number' ? first : res.rowCount) || 0, skipped: false };
+}
+
 /** In-memory equivalent of `truncationSql`, used by tests to pin the semantics. */
 export function applyRetention<T extends { ip: unknown; ip_prefix: unknown; ip_truncated: unknown; received_at: unknown }>(
   rows: T[],

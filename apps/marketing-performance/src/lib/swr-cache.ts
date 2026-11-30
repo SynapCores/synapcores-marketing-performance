@@ -1,0 +1,128 @@
+/**
+ * Tiny stale-while-revalidate cache for expensive, slowly changing report
+ * inputs (the visitor context in event-store.ts). Plain module, no I/O, so it
+ * can be unit-tested.
+ *
+ * - Fresh (age < freshMs): the cached value is returned.
+ * - Stale (freshMs <= age < maxStaleMs): the cached value is returned at once
+ *   and ONE background refresh starts (single flight). The next caller gets the
+ *   refreshed value once it has arrived. A failed refresh keeps the old value
+ *   (it is retried by the next caller) until it is maxStaleMs old.
+ * - Missing or older than maxStaleMs: the caller waits for a load. Concurrent
+ *   callers share it; a failed load is not cached.
+ * - invalidate() forgets entries; a load that was in flight when its entry was
+ *   invalidated still answers its waiting callers but is not kept.
+ *
+ * Age counts from when the value arrived, not from when its load started.
+ */
+export interface SwrCacheOptions {
+  freshMs: number;
+  maxStaleMs: number;
+  now?: () => number;
+  /** Called when a background refresh fails (the stale value stays). */
+  onRefreshError?: (err: unknown) => void;
+}
+
+interface Slot<V> {
+  value?: V;
+  at: number;
+  inflight?: Promise<V>;
+}
+
+export interface SwrCacheStats {
+  fresh: number;
+  stale: number;
+  loads: number;
+  refreshes: number;
+  refreshErrors: number;
+}
+
+export class SwrCache<K, V> {
+  readonly freshMs: number;
+  readonly maxStaleMs: number;
+  private readonly now: () => number;
+  private readonly onRefreshError?: (err: unknown) => void;
+  private readonly slots = new Map<K, Slot<V>>();
+  private readonly counters: SwrCacheStats = { fresh: 0, stale: 0, loads: 0, refreshes: 0, refreshErrors: 0 };
+
+  constructor(opts: SwrCacheOptions) {
+    this.freshMs = Math.max(0, Math.floor(opts.freshMs));
+    this.maxStaleMs = Math.max(this.freshMs, Math.floor(opts.maxStaleMs));
+    this.now = opts.now ?? Date.now;
+    this.onRefreshError = opts.onRefreshError;
+  }
+
+  get(key: K, load: () => Promise<V>): Promise<V> {
+    const slot = this.slots.get(key);
+    const now = this.now();
+    if (slot && slot.value !== undefined) {
+      const age = now - slot.at;
+      if (age < this.freshMs) {
+        this.counters.fresh++;
+        return Promise.resolve(slot.value);
+      }
+      if (age < this.maxStaleMs) {
+        this.counters.stale++;
+        if (!slot.inflight) this.start(key, slot, load, true);
+        return Promise.resolve(slot.value);
+      }
+    }
+    if (slot?.inflight) return slot.inflight;
+    const s: Slot<V> = slot ?? { at: 0 };
+    if (!slot) this.slots.set(key, s);
+    if (slot && slot.value !== undefined) {
+      // Too old to serve: drop the value so nobody gets it while we wait.
+      delete s.value;
+    }
+    return this.start(key, s, load, false);
+  }
+
+  invalidate(key?: K): void {
+    if (key === undefined) this.slots.clear();
+    else this.slots.delete(key);
+  }
+
+  stats(): SwrCacheStats {
+    return { ...this.counters };
+  }
+
+  private start(key: K, slot: Slot<V>, load: () => Promise<V>, background: boolean): Promise<V> {
+    if (background) this.counters.refreshes++;
+    else this.counters.loads++;
+    let p: Promise<V>;
+    try {
+      p = load();
+    } catch (err) {
+      p = Promise.reject(err);
+    }
+    const inflight = p.then(
+      (value) => {
+        if (this.slots.get(key) === slot && slot.inflight === inflight) {
+          slot.value = value;
+          slot.at = this.now();
+          delete slot.inflight;
+        }
+        return value;
+      },
+      (err: unknown) => {
+        if (this.slots.get(key) === slot && slot.inflight === inflight) {
+          delete slot.inflight;
+          if (slot.value === undefined) this.slots.delete(key);
+        }
+        throw err;
+      },
+    );
+    slot.inflight = inflight;
+    if (background) {
+      inflight.catch((err: unknown) => {
+        this.counters.refreshErrors++;
+        try {
+          this.onRefreshError?.(err);
+        } catch {
+          /* never let a logger break the cache */
+        }
+      });
+    }
+    return inflight;
+  }
+}
