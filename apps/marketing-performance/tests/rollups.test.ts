@@ -5,7 +5,7 @@ import path from 'node:path';
 import {
   BUCKET_S, FULL_END, ROLLUP_DDL, ROLLUP_TABLES, READ_BREAKDOWN_BOTS, READ_BREAKDOWN_VISITORS, READ_FUNNEL,
   FOLD_LIMIT, ROLLUP_COLUMNS, bucketForSince, canUseRollups, chunks, detectStatement, epochOf, floorBucket, foldSelect, insertStatements, isBudgetError,
-  metaFromRow, metaInsert, metaPrune,
+  contextWarmPolicy, metaFromRow, metaInsert, metaPrune, shouldPrimeContext,
   orphanDeletes, planRun, requestRollupRebuild, rollupSettings, supersededDeletes, takeRollupRebuild, touchedRange, tsOf, visible,
   type RollupMeta,
 } from '../src/lib/rollups/plan';
@@ -324,6 +324,38 @@ test('SwrCache.set: a load that started before set() does not replace the newer 
   assert.equal(await c.get('k', slow), 'from-refresh', 'and it stays fresh for freshForMs');
 });
 
+test('context warm-keeping: every ~4 min while visitor pages are used, every 25 min when idle', () => {
+  const policy = contextWarmPolicy(300_000);
+  assert.deepEqual(policy, { activeWindowMs: 1_800_000, activeReloadMs: 165_000, idleReloadMs: 1_500_000, freshForMs: 240_000, staleForMs: 2_100_000 });
+  const p = (ageMs: number | undefined, lastUseAgoMs: number | undefined, full = false) => shouldPrimeContext({ full, ageMs, lastUseAgoMs, policy });
+  assert.equal(p(undefined, undefined), true, 'nothing cached');
+  assert.equal(p(10_000, undefined, true), true, 'full rebuild');
+  assert.equal(p(120_000, 60_000), false, 'in use, 2 min old');
+  assert.equal(p(240_000, 60_000), true, 'in use, 4 min old');
+  assert.equal(p(240_000, undefined), false, 'idle since boot, 4 min old');
+  assert.equal(p(240_000, 31 * 60_000), false, 'idle for 31 min, 4 min old');
+  assert.equal(p(25 * 60_000, 31 * 60_000), true, 'idle, 25 min old');
+  // With 2-minute runs: idle reloads keep it under 27 min; staleForMs (35 min) keeps it servable.
+  assert.ok(policy.idleReloadMs + 2 * 60_000 < policy.staleForMs);
+});
+
+test('SwrCache.set staleForMs: an old context set by the refresh is served at once (one background refresh), not waited for', async () => {
+  let t = 0;
+  const c = new SwrCache<string, string>({ freshMs: 30_000, maxStaleMs: 300_000, now: () => t });
+  let loads = 0;
+  const load = async () => `loaded-${++loads}`;
+  c.set('k', 'warm', { freshForMs: 240_000, staleForMs: 2_100_000 });
+  t = 26 * 60_000; // idle for 26 min: past maxStaleMs, within staleForMs
+  assert.equal(await c.get('k', load), 'warm');
+  await new Promise((r) => setImmediate(r));
+  assert.equal(loads, 1, 'one background refresh');
+  assert.equal(await c.get('k', load), 'loaded-1');
+  // Past staleForMs a caller waits, as before.
+  c.set('k', 'warm2', { freshForMs: 240_000, staleForMs: 2_100_000 });
+  t += 2_100_001;
+  assert.equal(await c.get('k', load), 'loaded-2');
+});
+
 test('reduceBreakdown keeps NULL visitors/countries the way the live path does', () => {
   const r = reduceBreakdown('S', [
     { anonymous_id: null, country: null, country_name: null, events: 2, any_bot: 0 },
@@ -365,6 +397,10 @@ test('isDirectLoopback: the timer\'s direct call passes; anything through Apache
   assert.equal(isDirectLoopback(H({ 'x-forwarded-for': '127.0.0.1', 'x-forwarded-server': 'x' })), false);
   assert.equal(isDirectLoopback(H({ 'x-forwarded-for': '127.0.0.1', forwarded: 'for=1.2.3.4' })), false);
   assert.equal(isDirectLoopback(H({})), false);
+});
+
+test('pages record their use of the visitor context (the refresh keys its reload interval on it)', () => {
+  assert.match(src('src/lib/event-store.ts'), /export function visitorContext\(tenantId: string\): Promise<VisitorContext> \{\n  ctxUses\(\)\.set\(tenantId, Date\.now\(\)\);/);
 });
 
 test('reclassification asks for a full rollup rebuild; the store never writes pm_events', () => {

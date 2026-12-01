@@ -38,6 +38,8 @@ interface Slot<V> {
   freshUntil?: number;
   /** When set() last stored a value: a load started before it doesn't replace it. */
   setAt?: number;
+  /** set(): the value may be served stale (with a background refresh) until this time even past maxStaleMs. */
+  staleUntil?: number;
   inflight?: Promise<V>;
 }
 
@@ -75,7 +77,7 @@ export class SwrCache<K, V> {
         this.counters.fresh++;
         return Promise.resolve(slot.value);
       }
-      if (age < this.maxStaleMs) {
+      if (age < this.maxStaleMs || (slot.staleUntil !== undefined && now < slot.staleUntil)) {
         this.counters.stale++;
         if (!slot.inflight) this.start(key, slot, load, true);
         return Promise.resolve(slot.value);
@@ -94,9 +96,11 @@ export class SwrCache<K, V> {
   /**
    * Store a value loaded elsewhere (the rollup refresh keeps the visitor
    * context warm this way). It counts as fresh for max(freshMs, freshForMs),
-   * capped below maxStaleMs. A load already in flight still lands afterwards.
+   * capped at maxStaleMs, and may be served stale (with one background
+   * refresh) for max(maxStaleMs, staleForMs). A load that started before this
+   * set() doesn't replace the value when it lands.
    */
-  set(key: K, value: V, opts: { freshForMs?: number } = {}): void {
+  set(key: K, value: V, opts: { freshForMs?: number; staleForMs?: number } = {}): void {
     const now = this.now();
     const slot = this.slots.get(key) ?? { at: 0 };
     slot.value = value;
@@ -105,6 +109,9 @@ export class SwrCache<K, V> {
     const extra = Math.min(Math.max(0, Math.floor(opts.freshForMs ?? 0)), this.maxStaleMs);
     if (extra > this.freshMs) slot.freshUntil = now + extra;
     else delete slot.freshUntil;
+    const stale = Math.max(0, Math.floor(opts.staleForMs ?? 0));
+    if (stale > this.maxStaleMs) slot.staleUntil = now + stale;
+    else delete slot.staleUntil;
     this.slots.set(key, slot);
   }
 
@@ -149,6 +156,7 @@ export class SwrCache<K, V> {
             slot.value = value;
             slot.at = this.now();
             delete slot.freshUntil;
+            delete slot.staleUntil;
           }
           delete slot.inflight;
         }

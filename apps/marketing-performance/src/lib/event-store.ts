@@ -309,7 +309,19 @@ export function invalidateVisitorContext(tenantId?: string) {
  * as before, until the refresh lands.
  */
 export function visitorContext(tenantId: string): Promise<VisitorContext> {
+  ctxUses().set(tenantId, Date.now());
   return ctxCache().get(tenantId, () => loadVisitorContext(tenantId));
+}
+
+const CTX_USE_KEY = Symbol.for('synapcores.marketing-performance.visitor-context-uses');
+function ctxUses(): Map<string, number> {
+  const g = globalThis as unknown as Record<symbol, Map<string, number> | undefined>;
+  return (g[CTX_USE_KEY] ??= new Map());
+}
+
+/** Epoch ms a page last asked for this workspace's visitor context (undefined: not since boot). */
+export function visitorContextLastUse(tenantId: string): number | undefined {
+  return ctxUses().get(tenantId);
 }
 
 /**
@@ -317,9 +329,9 @@ export function visitorContext(tenantId: string): Promise<VisitorContext> {
  * refresh calls this every cycle, so no page waits on, or triggers, the four
  * whole-tenant scans).
  */
-export async function primeVisitorContext(tenantId: string, freshForMs: number): Promise<void> {
+export async function primeVisitorContext(tenantId: string, freshForMs: number, staleForMs = 0): Promise<void> {
   const ctx = await loadVisitorContext(tenantId);
-  ctxCache().set(tenantId, ctx, { freshForMs });
+  ctxCache().set(tenantId, ctx, { freshForMs, staleForMs });
 }
 
 /** Age of the cached visitor context in ms (undefined: none cached). */

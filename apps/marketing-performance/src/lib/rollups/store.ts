@@ -3,15 +3,15 @@ import { getAdminClient } from '@synapcores/app-framework/db/server';
 import { reportDb } from '../report-db';
 import {
   conversionFunnel, ensureEventsTable, kindLookup, primeVisitorContext, visitorBreakdown, visitorContext, visitorContextAge,
-  visitorContextMaxStaleMs, windowStart, type LiveReadOptions,
+  visitorContextLastUse, visitorContextMaxStaleMs, windowStart, type LiveReadOptions,
 } from '../event-store';
 import { FUNNEL_EVENT_TYPES, humanFunnel, type FunnelReport } from '../visitor/funnel';
 import { reduceBreakdown, type VisitorBreakdown } from '../visitor/breakdown';
 import type { KindVerdict } from '../visitor/kinds';
 import {
   BUCKET_S, DAY_S, FULL_END, FUNNEL_CAP, META_LAST_FULL, META_LATEST, READ_BREAKDOWN_BOTS, READ_BREAKDOWN_VISITORS, READ_FUNNEL,
-  ROLLUP_DDL, ROLLUP_TABLES, activeTenantsStatement, bucketForSince, canUseRollups, chunks, detectStatement, epochOf, floorBucket,
-  FOLD_LIMIT, foldSelect, insertStatements, isBudgetError, metaFromRow, metaInsert, metaPrune, orphanDeletes, planRun, rollupSettings,
+  ROLLUP_DDL, ROLLUP_TABLES, activeTenantsStatement, bucketForSince, canUseRollups, chunks, contextWarmPolicy, detectStatement, epochOf, floorBucket,
+  FOLD_LIMIT, foldSelect, insertStatements, isBudgetError, metaFromRow, metaInsert, metaPrune, orphanDeletes, planRun, rollupSettings, shouldPrimeContext,
   spanStatement, supersededDeletes,
   requestRollupRebuild, takeRollupRebuild, touchedRange, tsOf, type RollupMeta, type RollupTable,
 } from './plan';
@@ -224,22 +224,26 @@ async function refreshNow(opts: { full?: boolean }): Promise<RefreshSummary> {
     await sql(metaPrune(meta.run, Math.max(2 * DAY_S, settings.fullEveryS + 3_600)));
     lap('commit', t);
 
-    // Keep the visitor contexts of active workspaces warm. A context is
-    // reloaded when it is getting old (every other 2-minute run), not on every
-    // new event: visitors newer than it get the bot-flag verdict meanwhile, as
-    // before. A failure here doesn't fail the committed run.
+    // Keep the visitor contexts of active workspaces warm (plan.ts
+    // shouldPrimeContext: every ~4 min while visitor pages are in use, every
+    // 25 min when idle). Visitors newer than the context get the bot-flag
+    // verdict meanwhile, as before. A failure here doesn't fail the committed run.
     t = Date.now();
     const contexts: string[] = [];
     let contextError: string | undefined;
     try {
-      const maxStale = visitorContextMaxStaleMs();
-      const freshFor = Math.max(30_000, Math.min(4 * 60_000, maxStale - 60_000));
-      const reloadAfter = Math.max(0, freshFor - 75_000);
+      const policy = contextWarmPolicy(visitorContextMaxStaleMs());
       const active = (await sql(activeTenantsStatement(floorBucket(nowS - 30 * DAY_S)))).rows.map((r) => String(r.tenant_id));
       for (const tenant of active) {
-        const age = visitorContextAge(tenant);
-        if (full || age === undefined || age >= reloadAfter) {
-          await primeVisitorContext(tenant, freshFor);
+        const lastUse = visitorContextLastUse(tenant);
+        const prime = shouldPrimeContext({
+          full,
+          ageMs: visitorContextAge(tenant),
+          lastUseAgoMs: lastUse === undefined ? undefined : Date.now() - lastUse,
+          policy,
+        });
+        if (prime) {
+          await primeVisitorContext(tenant, policy.freshForMs, policy.staleForMs);
           statements += 4;
           contexts.push(tenant);
         }

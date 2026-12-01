@@ -415,3 +415,40 @@ export function takeRollupRebuild(): string | null {
   g[REBUILD_KEY] = undefined;
   return r;
 }
+
+// ── visitor-context warm-keeping ─────────────────────────────────────────────
+/**
+ * Loading a visitor context costs the engine ~+70-110 MiB for a moment (a
+ * window query over the tenant's events), so the refresh doesn't reload it
+ * every run around the clock:
+ * - while a visitor page used it in the last ACTIVE window: reload once it is
+ *   `activeReloadMs` old (every other 2-minute run), so pages never trigger
+ *   loads of their own;
+ * - when idle: reload once it is `idleReloadMs` old, and keep it servable
+ *   (stale, with one background refresh on the next visit) for `staleForMs`,
+ *   so the first visitor after a quiet spell still doesn't wait on a cold load.
+ */
+export interface ContextWarmPolicy {
+  activeWindowMs: number;
+  activeReloadMs: number;
+  idleReloadMs: number;
+  freshForMs: number;
+  staleForMs: number;
+}
+
+export function contextWarmPolicy(maxStaleMs: number): ContextWarmPolicy {
+  const freshForMs = Math.max(30_000, Math.min(4 * 60_000, maxStaleMs - 60_000));
+  return {
+    activeWindowMs: 30 * 60_000,
+    activeReloadMs: Math.max(0, freshForMs - 75_000),
+    idleReloadMs: 25 * 60_000,
+    freshForMs,
+    staleForMs: 35 * 60_000,
+  };
+}
+
+export function shouldPrimeContext(i: { full: boolean; ageMs: number | undefined; lastUseAgoMs: number | undefined; policy: ContextWarmPolicy }): boolean {
+  if (i.full || i.ageMs === undefined) return true;
+  const active = i.lastUseAgoMs !== undefined && i.lastUseAgoMs < i.policy.activeWindowMs;
+  return i.ageMs >= (active ? i.policy.activeReloadMs : i.policy.idleReloadMs);
+}
