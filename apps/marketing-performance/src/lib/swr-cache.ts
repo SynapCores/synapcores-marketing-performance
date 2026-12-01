@@ -34,6 +34,10 @@ export interface SwrCacheOptions {
 interface Slot<V> {
   value?: V;
   at: number;
+  /** set(): the value counts as fresh until this time even past freshMs. */
+  freshUntil?: number;
+  /** When set() last stored a value: a load started before it doesn't replace it. */
+  setAt?: number;
   inflight?: Promise<V>;
 }
 
@@ -67,7 +71,7 @@ export class SwrCache<K, V> {
     const now = this.now();
     if (slot && slot.value !== undefined) {
       const age = now - slot.at;
-      if (age < this.freshMs) {
+      if (age < this.freshMs || (slot.freshUntil !== undefined && now < slot.freshUntil)) {
         this.counters.fresh++;
         return Promise.resolve(slot.value);
       }
@@ -85,6 +89,29 @@ export class SwrCache<K, V> {
       delete s.value;
     }
     return this.start(key, s, load, false);
+  }
+
+  /**
+   * Store a value loaded elsewhere (the rollup refresh keeps the visitor
+   * context warm this way). It counts as fresh for max(freshMs, freshForMs),
+   * capped below maxStaleMs. A load already in flight still lands afterwards.
+   */
+  set(key: K, value: V, opts: { freshForMs?: number } = {}): void {
+    const now = this.now();
+    const slot = this.slots.get(key) ?? { at: 0 };
+    slot.value = value;
+    slot.at = now;
+    slot.setAt = now;
+    const extra = Math.min(Math.max(0, Math.floor(opts.freshForMs ?? 0)), this.maxStaleMs);
+    if (extra > this.freshMs) slot.freshUntil = now + extra;
+    else delete slot.freshUntil;
+    this.slots.set(key, slot);
+  }
+
+  /** Milliseconds since the cached value arrived (undefined: none cached). */
+  ageOf(key: K): number | undefined {
+    const slot = this.slots.get(key);
+    return slot && slot.value !== undefined ? this.now() - slot.at : undefined;
   }
 
   invalidate(key?: K): void {
@@ -106,6 +133,7 @@ export class SwrCache<K, V> {
         return Promise.reject(err);
       }
     };
+    const startedAt = this.now();
     const p: Promise<V> =
       background && this.refreshDelayMs > 0
         ? new Promise<V>((resolve, reject) => {
@@ -116,8 +144,12 @@ export class SwrCache<K, V> {
     const inflight = p.then(
       (value) => {
         if (this.slots.get(key) === slot && slot.inflight === inflight) {
-          slot.value = value;
-          slot.at = this.now();
+          // A set() that happened while this load ran holds newer data: keep it.
+          if (slot.setAt === undefined || startedAt >= slot.setAt || slot.value === undefined) {
+            slot.value = value;
+            slot.at = this.now();
+            delete slot.freshUntil;
+          }
           delete slot.inflight;
         }
         return value;

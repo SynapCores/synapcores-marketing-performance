@@ -1,5 +1,5 @@
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@synapcores/app-framework';
-import { conversionFunnel } from '@/lib/event-store';
+import { dashboardFunnel } from '@/lib/rollups/store';
 import type { FunnelStepResult } from '@/lib/visitor/funnel';
 
 function Steps({ steps }: { steps: FunnelStepResult[] }) {
@@ -28,7 +28,7 @@ export default async function FunnelCard({ tenantId }: { tenantId: string | null
   if (!tenantId) return null;
   let f;
   try {
-    f = await conversionFunnel(tenantId, 30);
+    f = await dashboardFunnel(tenantId, 30);
   } catch {
     return null; // never take the dashboard down over this card
   }

@@ -1,6 +1,6 @@
 import Link from 'next/link';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@synapcores/app-framework';
-import { visitorBreakdown } from '@/lib/event-store';
+import { dashboardBreakdown } from '@/lib/rollups/store';
 import { flag } from '../visitors/format';
 import { botLabel } from '@/lib/visitor/classify';
 
@@ -9,7 +9,7 @@ export default async function VisitorCard({ tenantId }: { tenantId: string | nul
   if (!tenantId) return null;
   let b;
   try {
-    b = await visitorBreakdown(tenantId, 30);
+    b = await dashboardBreakdown(tenantId, 30);
   } catch {
     return null; // never take the dashboard down over this card
   }

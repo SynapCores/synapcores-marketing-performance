@@ -1,0 +1,11 @@
+[Unit]
+Description=mktperf dashboard rollups refresh every 2 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=5s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

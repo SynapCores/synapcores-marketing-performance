@@ -33,6 +33,13 @@
  *                                         rotation (header salt_id changed) is always allowed.
  *      INSTALLS_DOWNLOAD_SITES            sites whose /download page feeds the funnel tile,
  *                                         default "synapcores.com,www.synapcores.com"
+ *
+ * 5. Dashboard rollups (lib/rollups): ~20 s after boot the app creates the
+ *    rollup tables if needed, folds all of pm_events in (a full rebuild at
+ *    every start) and warms the visitor context; after that the mktperf-rollups
+ *    systemd timer calls POST /api/internal/rollups every 2 minutes. The
+ *    route's token file is created here (ROLLUP_TOKEN_FILE). DASHBOARD_ROLLUPS=off
+ *    turns all of it off: the dashboard then reads pm_events live, as before.
  */
 export async function register() {
   if (process.env.NEXT_RUNTIME !== 'nodejs') return;
@@ -110,6 +117,31 @@ export async function register() {
     first.unref?.();
     const every = setInterval(run, importIntervalMs());
     every.unref?.();
+  }
+
+  {
+    const { rollupSettings } = await import('./lib/rollups/plan');
+    if (rollupSettings().enabled) {
+      const { ensureRollupToken, rollupTokenFile } = await import('./lib/rollups/token');
+      if (!ensureRollupToken()) console.error(`[rollups] cannot create or read the refresh token file ${rollupTokenFile()}; the refresh route will refuse every call`);
+      const first = setTimeout(async () => {
+        try {
+          const { refreshRollups } = await import('./lib/rollups/store');
+          // A full fold at every app start: picks up anything a previous process
+          // changed but never folded (e.g. a reclassification before a restart).
+          const r = await refreshRollups({ full: true });
+          console.log(
+            `[rollups] boot run ${r.run} ${r.full ? 'full' : 'incremental'} (${r.reason}): ${r.events} event(s), ${r.folded} row(s) folded, ` +
+              `${r.contexts.length} context(s) warmed, ${r.statements} statements, ${r.ms} ms`,
+          );
+        } catch (e) {
+          console.error('[rollups] boot refresh failed (the dashboard reads pm_events until a refresh succeeds):', (e as Error).message);
+        }
+      }, 20_000);
+      first.unref?.();
+    } else {
+      console.log('[rollups] off (DASHBOARD_ROLLUPS=off): the dashboard reads pm_events live');
+    }
   }
 
   const { getCrawlerMatcher, rangesAgeMs, refreshCrawlerRanges, refreshIntervalMs } = await import('./lib/visitor/crawler-ranges-store');

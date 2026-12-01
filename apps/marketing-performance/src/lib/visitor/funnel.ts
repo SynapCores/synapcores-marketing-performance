@@ -98,3 +98,22 @@ export function buildFunnel(rows: FunnelInputRow[]): FunnelReport {
     .sort((a, b) => (b.steps[0]?.visitors ?? 0) - (a.steps[0]?.visitors ?? 0) || a.site.localeCompare(b.site));
   return { steps: shape(all), sites };
 }
+
+/**
+ * The dashboard funnel from (site, event_type, anonymous_id, events) rows of
+ * non-bot events: humans only (internal and suspected visitors are left out
+ * like bots), shared by the live and the rollup path.
+ */
+export function humanFunnel(
+  rows: Array<Record<string, unknown>>,
+  kindOf: (id: string) => { kind: string } | undefined,
+): FunnelReport {
+  const asStr = (v: unknown) => (v == null ? null : String(v));
+  const kept = rows.filter((x) => (kindOf(String(x.anonymous_id))?.kind ?? 'human') === 'human');
+  return buildFunnel(kept.map((x) => ({
+    site: asStr(x.site),
+    event_type: asStr(x.event_type),
+    anonymous_id: asStr(x.anonymous_id),
+    events: Number(x.events ?? 1),
+  })));
+}

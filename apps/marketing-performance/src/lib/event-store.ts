@@ -9,7 +9,9 @@ import { guardedTruncation, retentionCutoff, retentionDays } from './visitor/ret
 import { SwrCache } from './swr-cache';
 import { tenantMatch } from './visitor/tenant-filter';
 import { visitorSource } from './visitor/source';
-import { buildFunnel, FUNNEL_EVENT_TYPES, FUNNEL_STEPS, type FunnelReport } from './visitor/funnel';
+import { FUNNEL_EVENT_TYPES, FUNNEL_STEPS, humanFunnel, type FunnelReport } from './visitor/funnel';
+import { reduceBreakdown, type VisitorBreakdown } from './visitor/breakdown';
+import { requestRollupRebuild } from './rollups/plan';
 import { classifyKinds, kindMatches, PASSIVE_EVENTS, type KindFilter, type KindVerdict, type VisitorKind, type VisitorProfile } from './visitor/kinds';
 import { trafficRules } from './visitor/traffic-rules';
 import { lookupAsn } from './visitor/asn';
@@ -310,6 +312,26 @@ export function visitorContext(tenantId: string): Promise<VisitorContext> {
   return ctxCache().get(tenantId, () => loadVisitorContext(tenantId));
 }
 
+/**
+ * Load the visitor context now and store it fresh for `freshForMs` (the rollup
+ * refresh calls this every cycle, so no page waits on, or triggers, the four
+ * whole-tenant scans).
+ */
+export async function primeVisitorContext(tenantId: string, freshForMs: number): Promise<void> {
+  const ctx = await loadVisitorContext(tenantId);
+  ctxCache().set(tenantId, ctx, { freshForMs });
+}
+
+/** Age of the cached visitor context in ms (undefined: none cached). */
+export function visitorContextAge(tenantId: string): number | undefined {
+  return ctxCache().ageOf(tenantId);
+}
+
+/** How long a cached context may be served at all (VISITOR_CONTEXT_STALE_MS, at least 30 s). */
+export function visitorContextMaxStaleMs(): number {
+  return ctxCache().maxStaleMs;
+}
+
 const PASSIVE_LIST = [...PASSIVE_EVENTS].map(lit).join(',');
 
 async function loadVisitorContext(tenantId: string): Promise<VisitorContext> {
@@ -573,15 +595,7 @@ async function loadFilterOptions(tenantId: string): Promise<FilterOptions> {
   };
 }
 
-export interface VisitorBreakdown {
-  since: string;
-  humans: { visitors: number; events: number };
-  bots: { visitors: number; events: number };
-  internal: { visitors: number; events: number };
-  suspected: { visitors: number; events: number };
-  countries: Array<{ country: string; country_name: string; visitors: number }>;
-  bots_by_name: Array<{ bot_name: string; bot_category: string; bot_verified: string | null; events: number }>;
-}
+export type { VisitorBreakdown } from './visitor/breakdown';
 
 /**
  * Start of a "last N days" window, rounded down to 5 minutes so the bound
@@ -592,52 +606,55 @@ export function windowStart(days: number, now = Date.now()): string {
   return sqlTs(new Date(Math.floor((now - days * 86400_000) / step) * step));
 }
 
-export async function visitorBreakdown(tenantId: string, days = 30): Promise<VisitorBreakdown> {
+/** Bots-by-name: busiest first; ties in a fixed order (same in the rollup read). */
+export const BOTS_ORDER = 'ORDER BY events DESC, bot_name, bot_category, bot_verified LIMIT 10';
+
+/** Options for the parity checker: a fixed visitor-kind lookup, and no report cache. */
+export interface LiveReadOptions {
+  kindOf?: (id: string) => KindVerdict | undefined;
+  uncached?: boolean;
+  /** Clock for the window start (both sides of a comparison use the same one). */
+  nowMs?: number;
+  /** Only events received up to this 'YYYY-MM-DD HH:MM:SS' (the rollups' watermark). */
+  receivedBy?: string;
+}
+
+export type KindOf = (id: string) => KindVerdict | undefined;
+
+/** The given kind lookup, or one over the (cached) visitor context. */
+export async function kindLookup(tenantId: string, given?: KindOf): Promise<KindOf> {
+  if (given) return given;
+  const ctx = await visitorContext(tenantId);
+  return (id: string) => ctx.kinds.get(id);
+}
+
+/** Extra predicate for LiveReadOptions.receivedBy (parameter $n), or ''. */
+function receivedByClause(o: LiveReadOptions, n: number): { sql: string; params: unknown[] } {
+  if (!o.receivedBy) return { sql: '', params: [] };
+  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(o.receivedBy)) throw new Error('bad receivedBy');
+  return { sql: ` AND (received_at <= $${n} OR received_at IS NULL)`, params: [o.receivedBy] };
+}
+
+export async function visitorBreakdown(tenantId: string, days = 30, opts: LiveReadOptions = {}): Promise<VisitorBreakdown> {
   await ensureEventsTable();
-  const since = windowStart(days);
-  const rdb = reportDb(tenantId);
-  const [perVisitor, bots, ctx] = await Promise.all([
+  const since = windowStart(days, opts.nowMs);
+  const rdb = opts.uncached ? db() : reportDb(tenantId);
+  const rb = receivedByClause(opts, 3);
+  const [perVisitor, bots, kindOf] = await Promise.all([
     rdb.sql<Row>(
       `SELECT anonymous_id, country, country_name, COUNT(*) AS events, MAX(CASE WHEN is_bot = TRUE THEN 1 ELSE 0 END) AS any_bot
-         FROM pm_events WHERE ${tenantMatch(1)} AND occurred_at >= $2 GROUP BY anonymous_id, country, country_name LIMIT ${MAX_VISITORS * 2}`,
-      [tenantId, since],
+         FROM pm_events WHERE ${tenantMatch(1)} AND occurred_at >= $2${rb.sql} GROUP BY anonymous_id, country, country_name LIMIT ${MAX_VISITORS * 2}`,
+      [tenantId, since, ...rb.params],
     ),
     rdb.sql<Row>(
       `SELECT bot_name, bot_category, bot_verified, COUNT(*) AS events
-         FROM pm_events WHERE ${tenantMatch(1)} AND occurred_at >= $2 AND is_bot = TRUE
-        GROUP BY bot_name, bot_category, bot_verified ORDER BY events DESC LIMIT 10`,
-      [tenantId, since],
+         FROM pm_events WHERE ${tenantMatch(1)} AND occurred_at >= $2 AND is_bot = TRUE${rb.sql}
+        GROUP BY bot_name, bot_category, bot_verified ${BOTS_ORDER}`,
+      [tenantId, since, ...rb.params],
     ),
-    visitorContext(tenantId),
+    kindLookup(tenantId, opts.kindOf),
   ]);
-  const acc: Record<VisitorKind, { ids: Set<string>; events: number }> = {
-    human: { ids: new Set(), events: 0 }, bot: { ids: new Set(), events: 0 }, internal: { ids: new Set(), events: 0 }, suspected: { ids: new Set(), events: 0 },
-  };
-  const countryIds = new Map<string, { name: string; ids: Set<string> }>();
-  for (const r of perVisitor.rows) {
-    const id = String(r.anonymous_id);
-    const k = ctx.kinds.get(id)?.kind ?? (Number(r.any_bot ?? 0) > 0 ? 'bot' : 'human');
-    acc[k].ids.add(id);
-    acc[k].events += Number(r.events ?? 0);
-    if (k === 'human' && r.country) {
-      const c = countryIds.get(String(r.country)) ?? { name: String(r.country_name ?? r.country), ids: new Set<string>() };
-      c.ids.add(id);
-      countryIds.set(String(r.country), c);
-    }
-  }
-  const pack = (k: VisitorKind) => ({ visitors: acc[k].ids.size, events: acc[k].events });
-  return {
-    since,
-    humans: pack('human'),
-    bots: pack('bot'),
-    internal: pack('internal'),
-    suspected: pack('suspected'),
-    countries: [...countryIds.entries()]
-      .map(([country, c]) => ({ country, country_name: c.name, visitors: c.ids.size }))
-      .sort((x, y) => y.visitors - x.visitors)
-      .slice(0, 10),
-    bots_by_name: bots.rows.map((r) => ({ bot_name: String(r.bot_name ?? 'Unknown'), bot_category: String(r.bot_category ?? 'other'), bot_verified: asStr(r.bot_verified), events: Number(r.events ?? 0) })),
-  };
+  return reduceBreakdown(since, perVisitor.rows, bots.rows, kindOf);
 }
 
 /**
@@ -646,28 +663,23 @@ export async function visitorBreakdown(tenantId: string, days = 30): Promise<Vis
  * visitor) triples — bounded by the LIMIT — and counts per step in JS so a
  * visitor is counted once per step even when a step has several event names.
  */
-export async function conversionFunnel(tenantId: string, days = 30): Promise<FunnelReport & { since: string; truncated: boolean }> {
+export async function conversionFunnel(tenantId: string, days = 30, opts: LiveReadOptions = {}): Promise<FunnelReport & { since: string; truncated: boolean }> {
   await ensureEventsTable();
-  const since = windowStart(days);
+  const since = windowStart(days, opts.nowMs);
   const cap = 50_000;
-  const r = await reportDb(tenantId).sql<Row>(
+  const rb = receivedByClause(opts, 3);
+  const r = await (opts.uncached ? db() : reportDb(tenantId)).sql<Row>(
     `SELECT site, event_type, anonymous_id, COUNT(*) AS events
        FROM pm_events
       WHERE ${tenantMatch(1)} AND occurred_at >= $2 AND is_bot = FALSE
-        AND event_type IN (${FUNNEL_EVENT_TYPES.map(lit).join(',')})
+        AND event_type IN (${FUNNEL_EVENT_TYPES.map(lit).join(',')})${rb.sql}
       GROUP BY site, event_type, anonymous_id
       LIMIT ${cap}`,
-    [tenantId, since],
+    [tenantId, since, ...rb.params],
   );
   // Humans only: internal and suspected visitors are left out like bots.
-  const ctx = await visitorContext(tenantId);
-  const rows = r.rows.filter((x) => (ctx.kinds.get(String(x.anonymous_id))?.kind ?? 'human') === 'human');
-  const report = buildFunnel(rows.map((x) => ({
-    site: asStr(x.site),
-    event_type: asStr(x.event_type),
-    anonymous_id: asStr(x.anonymous_id),
-    events: Number(x.events ?? 1),
-  })));
+  const kindOf = await kindLookup(tenantId, opts.kindOf);
+  const report = humanFunnel(r.rows, kindOf);
   return { ...report, since, truncated: r.rows.length >= cap };
 }
 
@@ -698,7 +710,12 @@ const sameVerdict = (r: Row, c: Classification) =>
 export async function reclassifyEvents(matcher: CrawlerMatcher, batchSize = 500): Promise<ReclassifyResult> {
   await ensureEventsTable();
   try {
-    return await reclassifyBatches(matcher, batchSize);
+    const r = await reclassifyBatches(matcher, batchSize);
+    if (r.changed) requestRollupRebuild(`reclassified ${r.changed} event(s)`);
+    return r;
+  } catch (e) {
+    requestRollupRebuild('reclassification failed part-way'); // some rows may have changed
+    throw e;
   } finally {
     invalidateReports();
   }
