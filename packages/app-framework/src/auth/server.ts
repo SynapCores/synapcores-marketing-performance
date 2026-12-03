@@ -9,6 +9,10 @@
  * SynapCores ONLY for the "log out everywhere" + "list my devices"
  * + audit-log surfaces. The JWT itself carries the userId; we
  * resolve tenant + role per-request from the DB.
+ *
+ * Neither the JWT nor the session output carries the tenant's
+ * SynapCores API key: server code looks it up by tenant id
+ * (../db/server.ts getClientForSession).
  */
 
 import 'server-only';
@@ -21,6 +25,8 @@ import { z } from 'zod';
 import { getAdminClient } from '../db/server';
 import { DEFAULT_ROLE_GRANTS, type Role } from '../rbac/types';
 import { redeemAuthToken } from './users';
+import { frameworkJwtCallback, frameworkSessionCallback } from './session-state';
+import { hasTenantApiKey } from './tenant-keys';
 import type {
   Session as FrameworkSession,
   TenantInfo,
@@ -60,16 +66,29 @@ export function createAuth(
           email: { label: 'Email', type: 'email' },
           password: { label: 'Password', type: 'password' },
         },
-        async authorize(raw) {
+        async authorize(raw, request) {
           const parsed = credentialsSchema.safeParse(raw);
           if (!parsed.success) return null;
+          // Brute-force guard: cap failed attempts per account and per client IP.
+          const email = parsed.data.email.trim().toLowerCase();
+          const ip = clientIpOf(request);
+          if (loginBlocked(`e:${email}`) || loginBlocked(`i:${ip}`)) {
+            console.warn(`[auth] login throttled email=${email} ip=${ip}`);
+            return null;
+          }
           let user;
           try {
             user = await verifyPassword(parsed.data.email, parsed.data.password);
           } catch {
             return null;
           }
-          return user ? { id: user.id, email: user.email, name: user.name } : null;
+          if (!user) {
+            loginFailed(`e:${email}`);
+            loginFailed(`i:${ip}`);
+            console.warn(`[auth] login failed email=${email} ip=${ip}`);
+            return null;
+          }
+          return { id: user.id, email: user.email, name: user.name };
         },
       }),
       // Magic-link provider — caller invokes `signIn('magic-link', { token })`
@@ -81,10 +100,13 @@ export function createAuth(
         credentials: {
           token: { label: 'Token', type: 'text' },
         },
-        async authorize(raw) {
+        async authorize(raw, request) {
+          const ip = clientIpOf(request);
+          if (loginBlocked(`i:${ip}`)) return null;
           const token = typeof raw?.token === 'string' ? raw.token : '';
           if (!token) return null;
           try {
+            loginFailed(`i:${ip}`); // counts every redemption attempt; success is rare and cheap
             const userId = await redeemAuthToken(token, 'magic-link');
             const user = await loadUser(userId);
             return user ? { id: user.id, email: user.email, name: user.name } : null;
@@ -99,20 +121,20 @@ export function createAuth(
     ],
     callbacks: {
       async jwt({ token, user }) {
-        if (user) {
-          token.userId = user.id;
-        }
-        return token;
+        // The cookie holds the user id only; key-bearing fields a token may
+        // carry from older code are dropped on every read.
+        return frameworkJwtCallback(token, user);
       },
       async session({ session, token }) {
         // Stuff our framework session shape onto the Auth.js session
-        // object. App code reads `session.framework`.
-        if (typeof token.userId === 'string') {
-          const framework = await resolveFrameworkSession(token.userId);
-          (session as unknown as { framework: FrameworkSession | null }).framework =
-            framework;
-        }
-        return session;
+        // object. App code reads `session.framework` through
+        // frameworkSessionOf() (./session-state.ts). The framework session
+        // is allow-listed on the way out: no tenant API key.
+        // A failed lookup (engine restarting / unreachable) is not "signed
+        // out". Throwing here would make Auth.js return no session (→ /login)
+        // and clear the cookie, so it is flagged instead; readers throw
+        // SessionUnavailableError and the page shows "Reconnecting…".
+        return frameworkSessionCallback(session, token, resolveFrameworkSession);
       },
       ...extraConfig.callbacks,
     },
@@ -243,37 +265,28 @@ async function resolveFrameworkSession(
       id: string;
       name: string;
       slug: string;
-      api_key_prefix: string;
     }>(
-      `SELECT id, name, slug, api_key_prefix
+      `SELECT id, name, slug
          FROM tenants WHERE id = $1 LIMIT 1`,
       [m.tenant_id],
     );
     const t = tenantResult.rows[0];
     if (!t) continue;
     memberships.push({
-      tenant: {
-        id: t.id,
-        name: t.name,
-        slug: t.slug,
-        apiKey: '', // not exposed in session shape — fetched separately for DB calls
-      },
+      tenant: { id: t.id, name: t.name, slug: t.slug },
       role: m.role as Role,
     });
   }
 
   const active = memberships[0] ?? null;
 
-  // Resolve API key for the active tenant from the framework's
-  // file-backed secret store. (Production deployments swap this for
-  // AWS Secrets Manager / GCP Secret Manager / Vault — see
-  // readTenantApiKey below.)
+  // The active tenant needs a provisioned SynapCores API key (same rule as
+  // before), but the key itself stays server-side: it is not put on the
+  // session. Code that queries with it reads it by tenant id
+  // (../db/server.ts getClientForSession, store in ./tenant-keys.ts).
   let activeTenant: TenantInfo | null = null;
-  if (active) {
-    const plaintext = await readTenantApiKey(active.tenant.id);
-    if (plaintext) {
-      activeTenant = { ...active.tenant, apiKey: plaintext };
-    }
+  if (active && (await hasTenantApiKey(active.tenant.id))) {
+    activeTenant = active.tenant;
   }
 
   const role = active?.role ?? null;
@@ -296,22 +309,33 @@ async function resolveFrameworkSession(
   };
 }
 
-/**
- * Read the plaintext tenant API key from the framework's secret store.
- *
- * Phase 1: local file at $FRAMEWORK_TENANT_KEYS_DIR/<tenant_id>.key.
- * Set FRAMEWORK_TENANT_KEYS_DIR (defaults to ./var/tenant-keys).
- *
- * Production swap-in: AWS Secrets Manager / GCP Secret Manager / Vault.
- */
-async function readTenantApiKey(tenantId: string): Promise<string | null> {
-  try {
-    const { readFile } = await import('node:fs/promises');
-    const { join } = await import('node:path');
-    const dir = process.env.FRAMEWORK_TENANT_KEYS_DIR ?? './var/tenant-keys';
-    const key = await readFile(join(dir, `${tenantId}.key`), 'utf-8');
-    return key.trim();
-  } catch {
-    return null;
+// ─── login throttling (per process) ──────────────────────────────────────
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS = 8;
+const loginFails = new Map<string, { n: number; until: number }>();
+
+function loginBlocked(key: string): boolean {
+  const e = loginFails.get(key);
+  if (!e) return false;
+  if (Date.now() > e.until) {
+    loginFails.delete(key);
+    return false;
   }
+  return e.n >= LOGIN_MAX_FAILS;
+}
+
+function loginFailed(key: string): void {
+  const now = Date.now();
+  if (loginFails.size > 50_000) loginFails.clear();
+  const e = loginFails.get(key);
+  if (!e || now > e.until) loginFails.set(key, { n: 1, until: now + LOGIN_WINDOW_MS });
+  else e.n += 1;
+}
+
+/** Real client IP: our single reverse proxy appends it as the LAST X-Forwarded-For entry. */
+function clientIpOf(request: unknown): string {
+  const h = (request as { headers?: Headers } | undefined)?.headers;
+  const xff = h?.get?.('x-forwarded-for');
+  if (xff) return xff.split(',').pop()!.trim();
+  return h?.get?.('x-real-ip') ?? 'unknown';
 }

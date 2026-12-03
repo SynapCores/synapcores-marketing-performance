@@ -1,6 +1,7 @@
 import 'server-only';
 import { redirect } from 'next/navigation';
 import { auth } from '../routes/auth';
+import { frameworkSessionOf } from '../auth/session-state';
 import {
   AppPageHeader,
   Button,
@@ -27,9 +28,8 @@ import {
 import type { Session } from '../auth/types';
 
 async function getSession(): Promise<Session | null> {
-  const raw = await auth();
-  if (!raw) return null;
-  return (raw as unknown as { framework: Session | null }).framework ?? null;
+  // Throws SessionUnavailableError (shown as "reconnecting") when the lookup failed.
+  return frameworkSessionOf(await auth());
 }
 
 async function mint(formData: FormData): Promise<void> {
@@ -68,7 +68,8 @@ async function revoke(formData: FormData): Promise<void> {
   } catch {
     redirect('/settings/mcp-tokens?err=forbidden');
   }
-  await revokeMcpToken(String(formData.get('id') ?? ''));
+  if (!session?.tenant) redirect('/login');
+  await revokeMcpToken(String(formData.get('id') ?? ''), session!.tenant!.id);
   redirect('/settings/mcp-tokens?ok=revoked');
 }
 

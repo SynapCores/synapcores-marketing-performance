@@ -1,0 +1,15 @@
+[Unit]
+Description=mktperf dashboard rollups refresh (POST /api/internal/rollups on the local app)
+After=mktperf-app.service
+
+[Service]
+Type=oneshot
+User=mktperf-app
+Group=mktperf-app
+ExecStart=/usr/local/sbin/mktperf-rollups-refresh.sh
+TimeoutStartSec=120
+Nice=5
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes

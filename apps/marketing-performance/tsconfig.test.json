@@ -1,0 +1,37 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "outDir": ".test-build",
+    "rootDir": ".",
+    "module": "commonjs",
+    "moduleResolution": "node",
+    "target": "es2022",
+    "jsx": "preserve",
+    "incremental": false,
+    "declaration": false,
+    "sourceMap": false,
+    "skipLibCheck": true,
+    "types": [
+      "node"
+    ]
+  },
+  "include": [
+    "tests/**/*.ts",
+    "src/lib/visitor/**/*.ts",
+    "src/lib/collector.ts",
+    "src/lib/timezone.ts",
+    "src/lib/query-cache.ts",
+    "src/lib/swr-cache.ts",
+    "src/lib/rollups/plan.ts",
+    "src/lib/rollups/direct.ts",
+    "src/lib/request-timing.ts",
+    "src/lib/recipe-sql.ts",
+    "src/lib/derived-rebuild.ts",
+    "src/lib/ingest-ids.ts",
+    "src/lib/collect-outcome.ts",
+    "src/lib/reconnect-policy.ts",
+    "src/lib/installs/**/*.ts",
+    "src/app/hydration-gate.ts"
+  ]
+}

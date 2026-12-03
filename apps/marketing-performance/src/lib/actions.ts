@@ -1,31 +1,31 @@
 'use server';
 import { revalidatePath } from 'next/cache';
 import { requireSession } from './session';
-import { loadSampleData, rebuildDerived, ingestRows, clearAll, recommend } from './warehouse';
+import { assertCanWrite } from './security';
+import { loadSampleData, rebuildDerived, ingestRecords, clearAll, recommend } from './warehouse';
 
 export async function recommendAction() {
   await requireSession();
   return recommend();
 }
-import { SOURCES, mapRows } from './sources';
-import { getAdminClient } from '@synapcores/app-framework/db/server';
+import { SOURCES } from './sources';
 
 export async function loadSampleAction() {
-  await requireSession();
+  assertCanWrite(await requireSession());
   await loadSampleData();
   revalidatePath('/dashboard'); revalidatePath('/tables'); revalidatePath('/campaigns');
   return { ok: true };
 }
 
 export async function rebuildAction() {
-  await requireSession();
+  assertCanWrite(await requireSession());
   await rebuildDerived();
   revalidatePath('/dashboard'); revalidatePath('/attribution'); revalidatePath('/campaigns');
   return { ok: true };
 }
 
 export async function clearAction() {
-  await requireSession();
+  assertCanWrite(await requireSession());
   await clearAll();
   revalidatePath('/dashboard'); revalidatePath('/tables');
   return { ok: true };
@@ -33,21 +33,14 @@ export async function clearAction() {
 
 /** Parse a CSV string (header row → keys) into source records and ingest them. */
 export async function ingestCsvAction(source: string, csv: string) {
-  await requireSession();
+  assertCanWrite(await requireSession());
+  if (typeof csv !== 'string' || csv.length > 5_000_000) return { ok: false, error: 'CSV too large (5 MB max per upload).' };
   const def = SOURCES[source];
   if (!def) return { ok: false, error: `Unknown source '${source}'` };
   const rows = parseCsv(csv);
   if (!rows.length) return { ok: false, error: 'No data rows found in the CSV.' };
 
-  const db = getAdminClient();
-  let startId = 1;
-  try {
-    const max = await db.sqlScalar<number>(`SELECT COALESCE(MAX(${def.keyColumn}), 0) FROM ${def.table}`);
-    if (typeof max === 'number') startId = max + 1;
-  } catch { /* ignore */ }
-
-  const mapped = mapRows(def, rows, startId);
-  const n = await ingestRows(def.table, def.columns, mapped);
+  const n = await ingestRecords(def, rows);
   try { await rebuildDerived(); } catch { /* ignore */ }
   revalidatePath('/dashboard'); revalidatePath('/tables');
   return { ok: true, ingested: n, table: def.table };
