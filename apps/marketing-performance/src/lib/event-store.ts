@@ -12,6 +12,7 @@ import { visitorSource } from './visitor/source';
 import { FUNNEL_EVENT_TYPES, FUNNEL_STEPS, humanFunnel, type FunnelReport } from './visitor/funnel';
 import { reduceBreakdown, type VisitorBreakdown } from './visitor/breakdown';
 import { requestRollupRebuild } from './rollups/plan';
+import { US_COUNTRIES } from './visitor/signals';
 import { classifyKinds, kindMatches, PASSIVE_EVENTS, type KindFilter, type KindVerdict, type VisitorKind, type VisitorProfile } from './visitor/kinds';
 import { trafficRules } from './visitor/traffic-rules';
 import { lookupAsn } from './visitor/asn';
@@ -348,7 +349,7 @@ const PASSIVE_LIST = [...PASSIVE_EVENTS].map(lit).join(',');
 
 async function loadVisitorContext(tenantId: string): Promise<VisitorContext> {
   await ensureEventsTable();
-  const [agg, first, ips, touches] = await Promise.all([
+  const [agg, first, ips, touches, foreign] = await Promise.all([
     db().sql<Row>(
       `SELECT anonymous_id, MIN(occurred_at) AS first_seen,
               SUM(CASE WHEN event_type = 'pageview' OR event_type = 'page_view' THEN 1 ELSE 0 END) AS pageviews,
@@ -358,14 +359,29 @@ async function loadVisitorContext(tenantId: string): Promise<VisitorContext> {
       [tenantId],
     ),
     db().sql<Row>(
-      `SELECT * FROM (SELECT tenant_id, anonymous_id, site, utm_source, referrer_domain, browser, os, device_type, screen_w, screen_h,
+      `SELECT * FROM (SELECT tenant_id, anonymous_id, site, utm_source, referrer_domain, browser, os, os_version, device_type, screen_w, screen_h, country, timezone,
               ROW_NUMBER() OVER (PARTITION BY anonymous_id ORDER BY occurred_at ASC) AS rn
          FROM pm_events WHERE ${tenantMatch(1)}) z WHERE rn = 1 LIMIT ${MAX_VISITORS}`,
       [tenantId],
     ),
     db().sql<Row>(`SELECT anonymous_id, ip FROM pm_events WHERE ${tenantMatch(1)} AND ip IS NOT NULL GROUP BY anonymous_id, ip LIMIT ${MAX_VISITORS * 3}`, [tenantId]),
     utmTouches(tenantId, null),
+    // Pageviews from outside the U.S. (few): checked against the US-only pages in signals.ts.
+    db().sql<Row>(
+      `SELECT anonymous_id, site, page_path, country FROM pm_events
+        WHERE ${tenantMatch(1)} AND event_type IN ('pageview', 'page_view') AND country IS NOT NULL
+          AND country NOT IN (${[...US_COUNTRIES].map(lit).join(',')})
+        GROUP BY anonymous_id, site, page_path, country LIMIT ${MAX_VISITORS}`,
+      [tenantId],
+    ),
   ]);
+  const FP = new Map<string, Array<{ site: string | null; path: string | null; country: string | null }>>();
+  for (const r of foreign.rows) {
+    const id = String(r.anonymous_id);
+    const l = FP.get(id) ?? [];
+    l.push({ site: asStr(r.site), path: asStr(r.page_path), country: asStr(r.country) });
+    FP.set(id, l);
+  }
   const F = new Map(first.rows.map((r) => [String(r.anonymous_id), r]));
   const I = new Map<string, string[]>();
   for (const r of ips.rows) {
@@ -392,6 +408,10 @@ async function loadVisitorContext(tenantId: string): Promise<VisitorContext> {
       os: asStr(fr.os),
       device_type: asStr(fr.device_type),
       screen: sw && sh ? `${sw}x${sh}` : null,
+      country: asStr(fr.country),
+      timezone: asStr(fr.timezone),
+      os_version: asStr(fr.os_version),
+      foreign_pages: FP.get(id) ?? [],
     };
   });
   const kinds = classifyKinds(profiles, trafficRules(), lookupAsn);

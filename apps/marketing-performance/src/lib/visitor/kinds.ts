@@ -20,6 +20,7 @@
  */
 import type { TrafficRules } from './traffic-rules';
 import { hostingLabel, type AsnInfo } from './asn';
+import { suspicionReason, type SignalInput } from './signals';
 
 export type VisitorKind = 'human' | 'internal' | 'suspected' | 'bot';
 export const VISITOR_KINDS: VisitorKind[] = ['human', 'internal', 'suspected', 'bot'];
@@ -37,7 +38,7 @@ export function parseKind(v: string | null | undefined, dflt: KindFilter = 'huma
   return (KIND_OPTIONS.some((o) => o.value === v) ? v : dflt) as KindFilter;
 }
 
-export interface VisitorProfile {
+export interface VisitorProfile extends Partial<SignalInput> {
   anonymous_id: string;
   first_seen: string; // 'YYYY-MM-DD HH:MM:SS' UTC
   site: string | null;
@@ -105,6 +106,13 @@ export function classifyKinds(
     }
     if (!v && p.any_bot) v = { kind: 'bot', reason: null };
     if (!v && burst.has(p.anonymous_id)) v = { kind: 'suspected', reason: burst.get(p.anonymous_id)! };
+    if (!v) {
+      const why = suspicionReason({
+        site: p.site, country: p.country ?? null, timezone: p.timezone ?? null, os: p.os, os_version: p.os_version ?? null,
+        foreign_pages: p.foreign_pages ?? [],
+      }, rules.usOnlyPages ?? []);
+      if (why) v = { kind: 'suspected', reason: why };
+    }
     if (!v) {
       for (const ip of p.ips) {
         const dc = rules.datacenter.match(ip);

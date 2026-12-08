@@ -9,11 +9,14 @@
  *                          on top of the hosting-ASN list in asn.ts
  *   VISITOR_BURST_MIN      visitors needed to call a burst (default 5)
  *   VISITOR_BURST_WINDOW_S window in seconds (default 60)
+ *   VISITOR_US_ONLY_PAGES  "site path-prefix" pages a site serves only to U.S. visitors
+ *                          (default: werkor.us gate; "off" disables; see signals.ts)
  *
  * Pure (env passed in), so it is unit tested directly.
  */
 import { isIP } from 'node:net';
 import { ipToBytes, normalizeIp } from './ip';
+import { parseUsOnlyPages, type PageRule } from './signals';
 
 export interface CidrEntry { cidr: string; label: string; v: 4 | 6; bits: number; key: bigint }
 
@@ -84,6 +87,7 @@ export interface TrafficRules {
   datacenter: CidrList;
   burstMin: number;
   burstWindowS: number;
+  usOnlyPages: PageRule[];
 }
 
 const posInt = (v: string | undefined, d: number, min: number, max: number) => {
@@ -97,13 +101,14 @@ export function rulesFromEnv(env: Record<string, string | undefined> = process.e
     datacenter: new CidrList(parseCidrList(env.VISITOR_DATACENTER_IPS)),
     burstMin: posInt(env.VISITOR_BURST_MIN, 5, 2, 1000),
     burstWindowS: posInt(env.VISITOR_BURST_WINDOW_S, 60, 5, 3600),
+    usOnlyPages: parseUsOnlyPages(env.VISITOR_US_ONLY_PAGES),
   };
 }
 
 let cached: { raw: string; rules: TrafficRules } | null = null;
 /** Rules from process.env, re-parsed only when the variables change. */
 export function trafficRules(): TrafficRules {
-  const raw = [process.env.VISITOR_INTERNAL_IPS, process.env.VISITOR_DATACENTER_IPS, process.env.VISITOR_BURST_MIN, process.env.VISITOR_BURST_WINDOW_S].join('|');
+  const raw = [process.env.VISITOR_INTERNAL_IPS, process.env.VISITOR_DATACENTER_IPS, process.env.VISITOR_BURST_MIN, process.env.VISITOR_BURST_WINDOW_S, process.env.VISITOR_US_ONLY_PAGES].join('|');
   if (!cached || cached.raw !== raw) cached = { raw, rules: rulesFromEnv() };
   return cached.rules;
 }

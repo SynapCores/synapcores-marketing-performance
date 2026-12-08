@@ -247,3 +247,43 @@ test('track.js: on page exit the queue goes out with sendBeacon (an XHR would be
   const names = (JSON.parse(beacons[0]!.body) as { events: Array<{ name: string }> }).events.map((e) => e.name);
   assert.deepEqual(names, ['pageview', 'page_exit']);
 });
+
+test('signals: US-only page rules (defaults, prefix/exact, off)', async () => {
+  const { parseUsOnlyPages, isUsOnlyPage } = await import('../src/lib/visitor/signals');
+  const r = parseUsOnlyPages(undefined);
+  assert.equal(isUsOnlyPage(r, 'werkor.us', '/homes/contractors/kosmos-remodeling-inc-brooklyn-761db8/'), true);
+  assert.equal(isUsOnlyPage(r, 'werkor.us', '/homes/contractors'), true);
+  assert.equal(isUsOnlyPage(r, 'werkor.us', '/login/'), true);
+  assert.equal(isUsOnlyPage(r, 'www.werkor.us', '/signup?plan=starter'), true);
+  assert.equal(isUsOnlyPage(r, 'werkor.us', '/company/acme-roofing/'), true);
+  assert.equal(isUsOnlyPage(r, 'werkor.us', '/login-help/'), false); // exact, not prefix
+  assert.equal(isUsOnlyPage(r, 'werkor.us', '/pricing/'), false);
+  assert.equal(isUsOnlyPage(r, 'synapcores.com', '/login'), false);
+  assert.deepEqual(parseUsOnlyPages('off'), []);
+  assert.equal(isUsOnlyPage(parseUsOnlyPages('example.com /x*'), 'example.com', '/x/y'), true);
+});
+
+test('kinds: geo-blocked page, timezone mismatch and emulated iOS are suspected; travellers are not', () => {
+  const k = classifyKinds([
+    // 2026-12-08 05:49Z: iOS 13.2.3 emulation, Asia/Shanghai, DE proxy, gated directory profile.
+    base('de', { ips: ['172.120.236.217'], os: 'iOS', os_version: '13', country: 'DE', timezone: 'Asia/Shanghai', screen: '375x812',
+      foreign_pages: [{ site: 'werkor.us', path: '/homes/contractors/kosmos-remodeling-inc-brooklyn-761db8/', country: 'DE' }] }),
+    base('tz', { ips: ['52.1.1.1'], country: 'US', timezone: 'Asia/Shanghai', screen: '1x2' }),
+    base('ios', { ips: ['52.1.1.2'], os: 'iOS', os_version: '13', country: 'US', timezone: 'America/Chicago', screen: '1x3' }),
+    base('vpn', { ips: ['52.1.1.3'], country: 'DE', timezone: 'America/New_York', screen: '1x4', foreign_pages: [{ site: 'werkor.us', path: '/pricing/', country: 'DE' }] }),
+    base('fr', { ips: ['52.1.1.4'], country: 'FR', timezone: 'Europe/Paris', screen: '1x5', foreign_pages: [{ site: 'werkor.us', path: '/', country: 'FR' }] }),
+    base('ios17', { ips: ['52.1.1.5'], os: 'iOS', os_version: '17', country: 'US', timezone: 'America/New_York', screen: '1x6' }),
+    base('pr', { ips: ['52.1.1.6'], country: 'PR', timezone: 'America/Puerto_Rico', screen: '1x7', foreign_pages: [] }),
+    // Global site: a developer in China on a U.S. VPN is a real visitor.
+    base('dev', { ips: ['52.1.1.7'], site: 'synapcores.com', country: 'US', timezone: 'Asia/Shanghai', screen: '1x8' }),
+  ], RULES);
+  assert.equal(k.get('de')?.kind, 'suspected');
+  assert.match(k.get('de')!.reason!, /DE pageview on US-only page \/homes\/contractors\//);
+  assert.deepEqual(k.get('tz'), { kind: 'suspected', reason: 'browser timezone Asia/Shanghai vs IP country US' });
+  assert.deepEqual(k.get('ios'), { kind: 'suspected', reason: 'outdated iOS 13 (emulated device)' });
+  assert.equal(k.get('vpn')?.kind, 'human'); // U.S. timezone abroad = VPN / travel
+  assert.equal(k.get('fr')?.kind, 'human'); // foreign visit to an open marketing page
+  assert.equal(k.get('ios17')?.kind, 'human');
+  assert.equal(k.get('pr')?.kind, 'human');
+  assert.equal(k.get('dev')?.kind, 'human');
+});
